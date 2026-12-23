@@ -1,0 +1,68 @@
+"""Room and verified-speaker policy for the voice assistant's tools."""
+
+from collections.abc import Mapping
+from dataclasses import dataclass
+
+from .house_config import DEFAULT_HOUSE, HouseConfig
+
+KNOWN_ROOMS = frozenset({"office", "living_room", "kitchen", "bedroom", "downstairs", "stairs"})
+OFFICE_ROOMS = frozenset({"office"})
+OFFICE_ONLY_TOOLS = frozenset({"gmail_search", "gmail_read_message", "gmail_create_draft", "calendar_list_events"})
+BASE_TOOLS = frozenset({
+    "ha_control_entity", "ha_get_state", "ha_list_home_summary", "ha_get_camera_snapshot", "end_session",
+})
+
+
+def normalize_room(room: str) -> str:
+    room = room.strip().lower()
+    if room not in KNOWN_ROOMS:
+        raise ValueError("Unknown room.")
+    return room
+
+
+def tools_for_room(room: str) -> frozenset[str]:
+    return BASE_TOOLS | OFFICE_ONLY_TOOLS if normalize_room(room) in OFFICE_ROOMS else BASE_TOOLS
+
+
+def resolve_speaker_role(speaker: str | None, speaker_roles: Mapping[str, str]) -> str:
+    name = speaker.strip().casefold() if speaker is not None else ""
+    if not name:
+        return "guest"
+    roles = {role for key, role in speaker_roles.items() if key.strip().casefold() == name}
+    if roles == {"admin"}:
+        return "admin"
+    if roles == {"household"}:
+        return "household"
+    return "guest"
+
+
+@dataclass(frozen=True, slots=True)
+class PolicyDecision:
+    allowed: bool
+    reason: str
+    require_high_tier: bool = False
+
+
+def authorize_action(
+    tool_name: str, *, room: str, speaker: str | None, tier: str,
+    speaker_roles: Mapping[str, str], entity_id: str | None = None, house: HouseConfig = DEFAULT_HOUSE,
+) -> PolicyDecision:
+    if tool_name not in tools_for_room(room):
+        return PolicyDecision(False, f"Tool {tool_name} is not available in room {room}.")
+    role = resolve_speaker_role(speaker, speaker_roles)
+    if tool_name in OFFICE_ONLY_TOOLS:
+        if role != "admin":
+            return PolicyDecision(False, "Only authorised admin speakers can use Office Google tools.", True)
+        if tier != "high":
+            return PolicyDecision(False, "Office Google tools require high-confidence voice verification.", True)
+        return PolicyDecision(True, "", True)
+    if tool_name == "ha_control_entity":
+        fireplace = entity_id in house.fireplace_entities
+        if role not in {"admin", "household"}:
+            return PolicyDecision(False, "Only authorised household speakers can control Home Assistant.", fireplace)
+        if fireplace and tier != "high":
+            return PolicyDecision(False, "Fireplace control requires high-confidence voice verification.", True)
+        if tier not in {"high", "grace"}:
+            return PolicyDecision(False, "Home Assistant control requires voice verification.")
+        return PolicyDecision(True, "", fireplace)
+    return PolicyDecision(True, "")  # Only the base read-only/session tools remain.

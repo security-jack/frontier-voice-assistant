@@ -1,0 +1,25 @@
+services:
+  ha-voice-hub:
+    build: .
+    read_only: true
+    tmpfs:
+      - /tmp
+      - /app/data/tls_ca:ro,noexec,nosuid,nodev
+      - /app/data/ota_keys:ro,noexec,nosuid,nodev
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
+    ports:
+      - "${HUB_BIND_IP:-127.0.0.1}:8765:8765"
+    volumes:
+      # A directory bind keeps atomic replacements of satellites.json visible.
+      - ./data:/app/data:ro
+      - ./data/tls:/app/data/tls:ro
+      - ./data/ota:/app/data/ota:ro
+      - ./data/hub_state:/app/state
+      - ./models:/app/models
+    env_file: .env
+    environment:
+      PYTHONUNBUFFERED: "1"
+      DEBUG_LOG_PATH: /app/state/debug_telemetry.jsonl
+      USAGE_LEDGER_PATH: /app/state/usage_ledger.json

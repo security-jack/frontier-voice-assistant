@@ -1,0 +1,24 @@
+Subject: Direct PETG 3D Print Quote — 5x Smart Speaker Enclosures (4 STLs)
+
+Hi,
+
+You printed an enclosure for me previously via Craftcloud and mentioned getting in touch directly for future jobs. Could I get a quote (including UK delivery) for printing the attached 4 STL files in PETG?
+
+Quantities & Colours (5 complete units — all 5 use the same 4 parts):
+- FrontBezel.stl     — Qty: 5 — Matte Light Grey / Warm Sand PETG (or closest matte light colour you stock)
+- SaucerCup.stl      — Qty: 5 — Matte Black / Dark Charcoal PETG
+- RearChassis.stl    — Qty: 5 — Matte Black / Dark Charcoal PETG
+- WallBackplate.stl  — Qty: 5 — Matte Black / Dark Charcoal PETG
+
+Print Settings (all 4 files are already oriented flat in their intended print pose and designed support-free):
+- Material: PETG
+- Nozzle: 0.4 mm
+- Layer height: Fixed 0.20 mm (including first layer — please keep adaptive/variable layer height OFF so the internal nut-pocket bridges land on exact layers)
+- Walls / perimeters: 4–5
+- Infill: 15–20% Gyroid
+- Supports: OFF (support-free design)
+- Scale: 100% (mm), supplied STL orientation
+
+Quick sanity check before running the batch: could you please quickly eyeball the slicer preview on SaucerCup's small internal bayonet dwell and the internal nut-pocket bridges just to confirm clean bridging with supports off?
+
+Thanks very much,

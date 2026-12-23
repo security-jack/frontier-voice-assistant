@@ -1,0 +1,43 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "ha-voice"
+version = "0.1.0"
+description = "Jabra voice prototype for Home Assistant"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "google-genai>=1.0.0",
+    "sounddevice",
+    "numpy",
+    "httpx",
+    "pydantic",
+    "pydantic-settings",
+    "python-dotenv",
+    "sherpa-onnx>=2.0.4",
+    "websockets>=17.4",
+    "pymicro-wakeword>=2.5.0",
+    "cryptography>=51.0.1",
+]
+
+[project.scripts]
+ha-voice = "ha_voice.cli:main"
+
+[dependency-groups]
+dev = ["pytest", "pytest-asyncio", "respx", "mypy"]
+
+[tool.hatch.build.targets.sdist]
+only-include = ["src", "tests", "pyproject.toml", "README.md", "house_config.example.json"]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/ha_voice"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+
+[[tool.mypy.overrides]]
+module = ["sounddevice", "sherpa_onnx", "pymicro_wakeword"]
+ignore_missing_imports = true

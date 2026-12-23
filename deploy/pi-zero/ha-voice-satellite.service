@@ -1,0 +1,25 @@
+[Unit]
+Description=HA Voice LAN satellite
+After=network-online.target sound.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=havoice
+SupplementaryGroups=audio
+WorkingDirectory=/opt/ha-voice
+EnvironmentFile=/etc/ha-voice/satellite.env
+Environment=OTA_ROOT=/var/lib/ha-voice/ota_slots OTA_ENABLED=true
+StateDirectory=ha-voice
+StateDirectoryMode=0700
+ExecStartPre=/opt/ha-voice/venv/bin/ha-voice --ota-check-rollback --ota-boot
+ExecStart=/bin/sh /opt/ha-voice/deploy/pi-zero/run-satellite.sh
+Restart=always
+RestartSec=2
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

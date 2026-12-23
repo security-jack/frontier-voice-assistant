@@ -1,0 +1,541 @@
+"""TLS hub: one authenticated satellite owns the active voice session."""
+
+import asyncio
+import base64
+import hashlib
+import logging
+import time
+from contextlib import AsyncExitStack
+from dataclasses import dataclass, field
+from http import HTTPStatus
+from typing import Any
+
+from websockets.asyncio.server import ServerConnection, serve
+from websockets.datastructures import MultipleValuesError
+from websockets.exceptions import ConnectionClosed
+from websockets.http11 import Request, Response
+
+from .alarm_guard import AlarmGuard
+from .audio import PLAY_RATE, is_voiced
+from .config import Settings
+from .google_client import GoogleWorkspaceClient
+from .ha_client import HomeAssistantClient
+from .live_client import LiveClient
+from .ota import OtaError, load_hub_ota_release, open_ota_file, parse_version
+from .satellite_protocol import (
+    AUDIO_DOWN, AUDIO_UP, MAX_AUDIO_FRAME, MAX_AUDIO_PCM, MAX_OTA_CHUNK, WIRE_LOGGER, SatelliteRegistry,
+    decode_control, encode_control, make_server_ssl_context, pack_audio, pack_ota_chunk, unpack_audio,
+)
+from .telemetry import TelemetryRecorder
+from .voice_id import ParallelVoiceVerifier, create_verifier
+
+log = logging.getLogger(__name__)
+_CLEAR_OUTPUT = encode_control("clear_output")
+_SLEEP_END = encode_control("session_end", play_sleep_chime=True)
+_SILENT_END = encode_control("session_end", play_sleep_chime=False)
+_OUTBOUND_LIMIT = 64
+_MAX_CONNECTIONS = 16
+_AUTH_RECHECK_S = 1.0
+
+
+def _is_session_start(frame: str) -> bool:
+    try:
+        return decode_control(frame).get("type") == "session_start"
+    except ValueError:
+        return False
+
+
+class RemoteAudioBridge:
+    """Event-loop-only PCM bridge compatible with the Live audio session."""
+
+    def __init__(self, send_queue: asyncio.Queue[str | bytes] | None = None, *, vad_rms: float = 90.0):
+        self.mic_queue: asyncio.Queue[tuple[bytes, float]] = asyncio.Queue(maxsize=60)
+        self.send_queue = send_queue if send_queue is not None else asyncio.Queue(maxsize=_OUTBOUND_LIMIT)
+        self._vad_rms = vad_rms
+        self._last_speech = time.monotonic()
+        self._playback_until = 0.0
+
+    def feed_mic(self, pcm16: bytes, captured_ts: float) -> None:
+        if is_voiced(pcm16, self._vad_rms):
+            self._last_speech = captured_ts
+        if self.mic_queue.full():
+            self.mic_queue.get_nowait()
+        self.mic_queue.put_nowait((pcm16, captured_ts))
+
+    def enqueue_output(self, pcm24k_bytes: bytes) -> None:
+        if len(pcm24k_bytes) % 2:
+            return
+        for offset in range(0, len(pcm24k_bytes), MAX_AUDIO_PCM):
+            # Leave space for an immediate clear and session_end, even on a slow link.
+            limit = self.send_queue.maxsize or _OUTBOUND_LIMIT
+            audio_limit = limit - 2 if limit > 2 else limit
+            if self.send_queue.qsize() >= audio_limit:
+                return
+            pcm = pcm24k_bytes[offset:offset + MAX_AUDIO_PCM]
+            self.send_queue.put_nowait(pack_audio(AUDIO_DOWN, pcm))
+            self._playback_until = max(self._playback_until, time.monotonic()) + len(pcm) / (2 * PLAY_RATE)
+
+    def clear_output(self) -> None:
+        self._playback_until = 0.0
+        # Preserve other controls, but don't grant a start that hasn't reached the speaker yet.
+        controls: list[str] = []
+        while not self.send_queue.empty():
+            message = self.send_queue.get_nowait()
+            if isinstance(message, str) and message != _CLEAR_OUTPUT and not _is_session_start(message):
+                controls.append(message)
+        for message in controls:
+            self.send_queue.put_nowait(message)
+        if not self.send_queue.full():
+            self.send_queue.put_nowait(_CLEAR_OUTPUT)
+
+    def output_pending(self) -> bool:
+        return time.monotonic() < self._playback_until
+
+    def is_playback_echo(self, captured_ts: float, tail_s: float = 0.16) -> bool:
+        return self._playback_until > 0.0 and captured_ts < self._playback_until + tail_s
+
+    def last_speech_time(self) -> float:
+        return self._last_speech
+
+
+class _Connection(ServerConnection):
+    room: str | None = None
+    token_sha256: str | None = None
+
+    def connection_made(self, transport: asyncio.BaseTransport) -> None:
+        # Reserve capacity before reading a WebSocket request, even if no HTTP headers arrive.
+        at_capacity = len(self.server.handler_tasks) >= _MAX_CONNECTIONS
+        super().connection_made(transport)
+        if at_capacity:
+            transport.close()
+
+
+@dataclass(eq=False, slots=True)
+class _Satellite:
+    room: str
+    socket: ServerConnection
+    token_sha256: str
+    outbound: asyncio.Queue[str | bytes] = field(default_factory=lambda: asyncio.Queue(maxsize=_OUTBOUND_LIMIT))
+    overloaded: asyncio.Event = field(default_factory=asyncio.Event)
+    revoked: asyncio.Event = field(default_factory=asyncio.Event)
+    detached: bool = False
+    bridge: RemoteAudioBridge | None = None
+    version: str | None = None
+    protocol: int = 0
+    send_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    ota_offer_task: asyncio.Task[None] | None = None
+    ota_task: asyncio.Task[None] | None = None
+    ota_interrupted: bool = False
+
+    def control(self, msg_type: str, **fields: Any) -> bool:
+        try:
+            self.outbound.put_nowait(encode_control(msg_type, **fields))
+        except asyncio.QueueFull:
+            self.overloaded.set()
+            return False
+        return True
+
+
+class VoiceHubServer:
+    max_connections = _MAX_CONNECTIONS
+
+    def __init__(self, settings: Settings, *, telemetry: TelemetryRecorder | None = None):
+        self.settings = settings
+        self.telemetry = telemetry
+        self.registry = SatelliteRegistry(settings.satellites_path)
+        self.alarm_guard = AlarmGuard(settings, on_alarm_armed=self._on_alarm_armed, telemetry=telemetry)
+        self.ha: HomeAssistantClient
+        self.google: GoogleWorkspaceClient
+        self.voice_verifier: ParallelVoiceVerifier | None = None
+        self._satellites: dict[str, _Satellite] = {}
+        self._candidates: dict[_Satellite, float] = {}
+        self._arbitration_task: asyncio.Task[None] | None = None
+        self._active: _Satellite | None = None
+        self._session_task: asyncio.Task[None] | None = None
+        self._last_room: str | None = None
+
+    def _emit(self, event: str, **fields: Any) -> None:
+        if self.telemetry is not None:
+            self.telemetry.emit(event, **fields)
+
+    def alarm_allows(self) -> bool:
+        return self.alarm_guard.is_disarmed()
+
+    async def run(self) -> None:
+        signing_key = self.settings.ota_dir / "ota_signing.key"
+        if signing_key.exists() or signing_key.is_symlink():
+            log.error("Remove the private signing key from the hub OTA directory before starting the hub.")
+            raise OtaError("A private signing key must not be present in the hub OTA directory.")
+        legacy_ca_key = self.settings.hub_tls_cert_path.parent / "hub_ca.key"
+        if legacy_ca_key.exists() or legacy_ca_key.is_symlink():
+            log.error("Move the legacy CA private key out of the server TLS directory before starting the hub.")
+            raise FileExistsError("Legacy CA private key in server TLS directory.")
+        tls = make_server_ssl_context(self.settings.hub_tls_cert_path, self.settings.hub_tls_key_path)
+        async with AsyncExitStack() as stack:
+            self.ha = await stack.enter_async_context(HomeAssistantClient(self.settings))
+            self.google = await stack.enter_async_context(GoogleWorkspaceClient(self.settings))
+            if self.settings.voice_id_required:
+                try:
+                    self.voice_verifier = await create_verifier(self.settings)
+                except Exception:
+                    log.warning("Voice ID setup failed; verified actions are locked.")
+                if self.voice_verifier is not None:
+                    stack.callback(self.voice_verifier.close)
+            await stack.enter_async_context(self.alarm_guard)
+            server = await stack.enter_async_context(serve(
+                self._handle, self.settings.hub_bind_host, self.settings.hub_port,
+                ssl=tls, process_request=self._authenticate, create_connection=_Connection,
+                compression=None, max_size=MAX_AUDIO_FRAME, max_queue=8, close_timeout=2, logger=WIRE_LOGGER,
+                open_timeout=5, ssl_handshake_timeout=5, backlog=self.max_connections,
+            ))
+            log.info("TLS voice hub listening on port %d.", self.settings.hub_port)
+            try:
+                await server.serve_forever()
+            finally:
+                # Close clients before releasing the shared verifier and service clients.
+                server.close()
+                await server.wait_closed()
+                self._cancel_arbitration()
+                if self._session_task is not None:
+                    self._cancel_session()
+                    await asyncio.gather(self._session_task, return_exceptions=True)
+
+    def _authenticate(self, socket: ServerConnection, request: Request) -> Response | None:
+        if len(self._satellites) >= self.max_connections:
+            return socket.respond(HTTPStatus.SERVICE_UNAVAILABLE, "Satellite connection limit reached.\n")
+        try:
+            header = request.headers.get("Authorization", "")
+        except MultipleValuesError:
+            header = ""
+        scheme, _, token = header.partition(" ")
+        room = self.registry.authenticate(token) if scheme.lower() == "bearer" else None
+        if room is None or not isinstance(socket, _Connection):
+            return socket.respond(HTTPStatus.UNAUTHORIZED, "Satellite authentication required.\n")
+        socket.room = room
+        socket.token_sha256 = hashlib.sha256(token.encode("utf-8")).hexdigest()
+        return None
+
+    async def _handle(self, socket: ServerConnection) -> None:
+        if not isinstance(socket, _Connection) or socket.room is None or socket.token_sha256 is None:
+            await socket.close(code=1008)
+            return
+        satellite = _Satellite(socket.room, socket, socket.token_sha256)
+        if not self.registry.is_digest_valid(satellite.room, satellite.token_sha256):
+            await socket.close(code=4401, reason="Satellite token revoked.")
+            return
+        previous = self._satellites.get(satellite.room)
+        self._satellites[satellite.room] = satellite
+        self._emit("hub_satellite_connected", room=satellite.room)
+        tasks: list[asyncio.Task[Any]] = []
+        try:
+            if previous is not None:
+                self._detach(previous)
+                await previous.socket.close(code=1008, reason="Satellite replaced.")
+            # New PCM and controls use one writer; receive and send never block each other.
+            tasks = [
+                asyncio.create_task(self._read(satellite)), asyncio.create_task(self._write(satellite)),
+                asyncio.create_task(satellite.overloaded.wait()), asyncio.create_task(satellite.revoked.wait()),
+            ]
+            done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+            if satellite.revoked.is_set():
+                await socket.close(code=4401, reason="Satellite token revoked.")
+            for task in done:
+                task.result()
+        except ConnectionClosed:
+            pass
+        except ValueError:
+            await socket.close(code=1002, reason="Invalid satellite frame.")
+        except TimeoutError:
+            await socket.close(code=1011, reason="Satellite connection stalled.")
+        finally:
+            self._detach(satellite)
+            tasks.extend(task for task in (satellite.ota_offer_task, satellite.ota_task) if task is not None)
+            for task in tasks:
+                task.cancel()
+            if tasks:
+                await asyncio.gather(*tasks, return_exceptions=True)
+            self._emit("hub_satellite_disconnected", room=satellite.room)
+
+    def _detach(self, satellite: _Satellite) -> None:
+        if satellite.detached:
+            return
+        satellite.detached = True
+        if self._satellites.get(satellite.room) is satellite:
+            del self._satellites[satellite.room]
+        self._candidates.pop(satellite, None)
+        if self.voice_verifier is not None:
+            self.voice_verifier.clear_grace()
+        if self._active is satellite and self._session_task is not None:
+            satellite.bridge = None
+            # A replaced link is no longer an authorisation to keep the session alive.
+            self._cancel_session()
+
+    def _verify_link(self, satellite: _Satellite) -> bool:
+        if satellite.detached:
+            return False
+        if self.registry.is_digest_valid(satellite.room, satellite.token_sha256):
+            return True
+        self._detach(satellite)
+        satellite.revoked.set()
+        return False
+
+    async def _write(self, satellite: _Satellite) -> None:
+        while True:
+            frame = await satellite.outbound.get()
+            async with satellite.send_lock:
+                start = isinstance(frame, str) and _is_session_start(frame)
+                if (start or isinstance(frame, bytes) or frame == _SLEEP_END) and not self._verify_link(satellite):
+                    return
+                if not self.alarm_allows():
+                    if start or isinstance(frame, bytes):
+                        continue
+                    if frame == _SLEEP_END:
+                        frame = _SILENT_END
+                await self._send_frame(satellite, frame)
+
+    @staticmethod
+    async def _send_frame(satellite: _Satellite, frame: str | bytes) -> None:
+        async with asyncio.timeout(2):
+            await satellite.socket.send(frame)
+
+    async def _read(self, satellite: _Satellite) -> None:
+        while True:
+            try:
+                async with asyncio.timeout(_AUTH_RECHECK_S):
+                    frame = await satellite.socket.recv()
+            except TimeoutError:
+                # Protocol-level WebSocket pings aren't application messages.
+                if not self._verify_link(satellite):
+                    return
+                continue
+            if self._satellites.get(satellite.room) is not satellite:
+                return
+            if not self._verify_link(satellite):
+                return
+            if isinstance(frame, bytes):
+                direction, pcm = unpack_audio(frame)
+                if direction != AUDIO_UP:
+                    raise ValueError("Expected microphone PCM.")
+                if self._active is satellite and satellite.bridge is not None and self.alarm_allows():
+                    satellite.bridge.feed_mic(pcm, time.monotonic())
+                continue
+            message = decode_control(frame)
+            if message.get("type") == "ping":
+                satellite.control("pong")
+                continue
+            if message.get("type") == "hello":
+                self._hello(satellite, message)
+                continue
+            if message.get("type") == "ota_request":
+                self._request_ota(satellite, message.get("version"))
+                continue
+            if message.get("type") != "wake":
+                raise ValueError("Expected a wake message.")
+            rms, prob = message.get("rms"), message.get("prob")
+            if (not isinstance(rms, (int, float)) or isinstance(rms, bool) or not 0 <= rms <= 32768
+                    or not isinstance(prob, (int, float)) or isinstance(prob, bool) or not 0 <= prob <= 1):
+                raise ValueError("Invalid wake metrics.")
+            self._wake(satellite, float(rms))
+
+    def _wake(self, satellite: _Satellite, rms: float) -> None:
+        if not self.alarm_allows():
+            satellite.control("session_denied", reason="alarm_locked")
+        elif self._session_task is not None:
+            satellite.control("session_denied", reason="busy")
+        elif satellite not in self._candidates:
+            for peer in self._satellites.values():
+                if peer.ota_task is not None:
+                    peer.ota_interrupted = True
+            self._candidates[satellite] = rms
+            if self._arbitration_task is None:
+                if len(self._satellites) == 1 or self.settings.hub_arbitration_ms == 0:
+                    self._choose_winner()
+                else:
+                    self._arbitration_task = asyncio.create_task(self._arbitrate())
+
+    def _hello(self, satellite: _Satellite, message: dict[str, Any]) -> None:
+        version, protocol = message.get("version"), message.get("protocol")
+        if (satellite.version is not None or not isinstance(version, str)
+                or type(protocol) is not int or not 1 <= protocol <= 2**31 - 1):
+            raise ValueError("Invalid satellite hello.")
+        try:
+            parse_version(version)
+        except OtaError:
+            raise ValueError("Invalid satellite hello version.") from None
+        satellite.version, satellite.protocol = version, protocol
+        satellite.control("config", wake_threshold=self.settings.wake_word_threshold,
+                          wake_chime_enabled=self.settings.wake_chime_enabled)
+        satellite.ota_offer_task = asyncio.create_task(self._offer_ota(satellite))
+
+    async def _offer_ota(self, satellite: _Satellite) -> None:
+        try:
+            if not self.alarm_allows():
+                return
+            release = await asyncio.to_thread(
+                load_hub_ota_release, self.settings.ota_dir, public_key_path=self.settings.ota_public_key_path,
+            )
+            if release is None or satellite.version is None or not self._verify_link(satellite) or not self.alarm_allows():
+                return
+            manifest = release[0]
+            if parse_version(manifest.version) > parse_version(satellite.version) and manifest.min_protocol <= satellite.protocol:
+                satellite.control("ota_available", version=manifest.version, sha256=manifest.sha256,
+                                  size=manifest.size, filename=manifest.filename)
+        except (OtaError, OSError):
+            log.warning("Hub OTA release could not be loaded.")
+
+    def _ota_idle(self) -> bool:
+        return self.alarm_allows() and self._session_task is None and not self._candidates
+
+    def _request_ota(self, satellite: _Satellite, version: object) -> None:
+        if satellite.ota_task is not None and not satellite.ota_task.done():
+            return
+        if not self._ota_idle():
+            satellite.control("ota_denied", reason="alarm_locked" if not self.alarm_allows() else "busy")
+            return
+        if not isinstance(version, str) or satellite.version is None:
+            satellite.control("ota_denied", reason="invalid_request")
+            return
+        try:
+            if parse_version(version) <= parse_version(satellite.version):
+                raise OtaError("Version is not newer.")
+        except OtaError:
+            satellite.control("ota_denied", reason="invalid_version")
+            return
+        satellite.ota_interrupted = False
+        satellite.ota_task = asyncio.create_task(self._serve_ota(satellite, version))
+
+    async def _serve_ota(self, satellite: _Satellite, version: str) -> None:
+        started = completed = False
+
+        def allowed() -> bool:
+            return not satellite.ota_interrupted and self._ota_idle() and self._verify_link(satellite)
+
+        try:
+            release = await asyncio.to_thread(
+                load_hub_ota_release, self.settings.ota_dir, public_key_path=self.settings.ota_public_key_path,
+            )
+            if release is None or release[0].version != version or release[0].min_protocol > satellite.protocol:
+                satellite.control("ota_denied", reason="release_unavailable")
+                return
+            manifest, raw, sig, wheel = release
+            async with satellite.send_lock:
+                if not allowed():
+                    if not satellite.detached:
+                        await self._send_frame(satellite, encode_control("ota_abort", reason="interrupted"))
+                    return
+                with open_ota_file(wheel) as file:
+                    started = True
+                    self._emit("hub_ota_started", room=satellite.room)
+                    await self._send_frame(satellite, encode_control(
+                        "ota_begin", manifest_b64=base64.b64encode(raw).decode("ascii"),
+                        sig_b64=sig.decode("ascii"), size=manifest.size,
+                    ))
+                    remaining = manifest.size
+                    while remaining and allowed():
+                        chunk = await asyncio.to_thread(file.read, min(remaining, MAX_OTA_CHUNK))
+                        if not chunk or not allowed():
+                            break
+                        await self._send_frame(satellite, pack_ota_chunk(chunk))
+                        remaining -= len(chunk)
+                        await asyncio.sleep(0)  # Let wake and alarm handlers run between writes.
+                    if not remaining and allowed():
+                        await self._send_frame(satellite, encode_control("ota_end", sha256=manifest.sha256))
+                        completed = True
+                    elif not satellite.detached:
+                        await self._send_frame(satellite, encode_control("ota_abort", reason="interrupted"))
+        except (ConnectionClosed, TimeoutError):
+            satellite.overloaded.set()
+        except (OtaError, OSError):
+            satellite.control("ota_abort" if started else "ota_denied", reason="release_unavailable")
+        finally:
+            if started:
+                self._emit("hub_ota_completed" if completed else "hub_ota_aborted", room=satellite.room)
+
+    async def _arbitrate(self) -> None:
+        await asyncio.sleep(self.settings.hub_arbitration_ms / 1000)
+        self._arbitration_task = None
+        self._choose_winner()
+
+    def _cancel_arbitration(self) -> None:
+        if self._arbitration_task is not None:
+            self._arbitration_task.cancel()
+            self._arbitration_task = None
+        self._candidates.clear()
+
+    def _choose_winner(self) -> None:
+        candidates, self._candidates = self._candidates, {}
+        candidates = {satellite: rms for satellite, rms in candidates.items() if self._verify_link(satellite)}
+        if not candidates:
+            return
+        if not self.alarm_allows():
+            for satellite in candidates:
+                satellite.control("session_denied", reason="alarm_locked")
+            return
+        winner = max(candidates, key=candidates.__getitem__)
+        self._emit("hub_wake_arbitration", winner_room=winner.room, candidates=len(candidates))
+        for satellite in candidates:
+            if satellite is not winner:
+                satellite.control("session_denied", reason="lost_arbitration")
+        bridge = RemoteAudioBridge(winner.outbound, vad_rms=self.settings.voice_id_vad_rms)
+        if not winner.control("session_start", play_chime=self.settings.wake_chime_enabled):
+            return
+        winner.bridge = bridge
+        self._active = winner
+        task = self._session_task = asyncio.create_task(self._run_session(winner, bridge))
+        task.add_done_callback(self._release_session)
+
+    def _release_session(self, task: asyncio.Task[None]) -> None:
+        if self._session_task is task:
+            self._session_task = None
+            self._active = None
+
+    def _cancel_session(self) -> None:
+        task = self._session_task
+        if task is not None and not task.done() and not task.cancelling():
+            task.cancel()
+
+    async def _run_session(self, satellite: _Satellite, bridge: RemoteAudioBridge) -> None:
+        completed = False
+        self._emit("hub_session_started", room=satellite.room)
+        try:
+            if not self._verify_link(satellite) or not self.alarm_allows():
+                return
+            if self._last_room != satellite.room and self.voice_verifier is not None:
+                self.voice_verifier.clear_grace()
+            self._last_room = satellite.room
+            live = LiveClient(
+                self.settings.model_copy(update={"default_room": satellite.room}), self.ha, google=self.google,
+                alarm_guard=self.alarm_guard, voice_verifier=self.voice_verifier, telemetry=self.telemetry,
+                manage_alarm_callback=False,
+            )
+            ignore_before = time.monotonic() + (0.15 if self.settings.wake_chime_enabled else 0.0)
+            completed = await live.run_session(audio=bridge, ignore_voice_before_ts=ignore_before)
+        except Exception as exc:
+            log.warning("Hub Live session failed (%s).", type(exc).__name__)
+        finally:
+            if satellite.bridge is bridge:
+                self._end_session(satellite, completed=completed)
+            self._emit("hub_session_ended", room=satellite.room)
+
+    def _end_session(self, satellite: _Satellite, *, completed: bool) -> None:
+        bridge = satellite.bridge
+        if bridge is None:
+            return
+        satellite.bridge = None
+        normal_end = completed and self.alarm_allows()
+        if not normal_end:
+            bridge.clear_output()
+        satellite.control("session_end", play_sleep_chime=normal_end and self.settings.wake_chime_enabled)
+
+    async def _on_alarm_armed(self, _state: str) -> None:
+        for satellite in self._satellites.values():
+            if satellite.ota_task is not None:
+                satellite.ota_interrupted = True
+        for satellite in self._candidates:
+            satellite.control("session_denied", reason="alarm_locked")
+        self._cancel_arbitration()
+        if self.voice_verifier is not None:
+            self.voice_verifier.clear_grace()
+        if self._active is not None:
+            self._end_session(self._active, completed=False)
+        self._cancel_session()

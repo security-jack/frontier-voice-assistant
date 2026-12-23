@@ -1,0 +1,62 @@
+{
+  "write_entities": [
+    "light.office", "fan.office", "light.bedroom", "fan.bedroom",
+    "light.upstairs", "light.downstairs", "switch.kitchen_main", "switch.kitchen_under_cupboard",
+    "switch.utility_lights", "switch.garage_lights", "media_player.living_room",
+    "media_player.kitchen", "media_player.upstairs", "media_player.living_room_tv",
+    "media_player.bedroom_tv", "todo.shopping_list", "button.fireplace_turn_on",
+    "button.fireplace_turn_off", "select.fireplace_heat_level"
+  ],
+  "read_entities": [
+    "weather.home", "climate.main_thermostat", "camera.front_door", "camera.garden",
+    "binary_sensor.fireplace_power", "sensor.fireplace_room_temperature", "alarm_control_panel.home_alarm",
+    "light.office", "fan.office", "light.bedroom", "fan.bedroom",
+    "light.upstairs", "light.downstairs", "switch.kitchen_main", "switch.kitchen_under_cupboard",
+    "switch.utility_lights", "switch.garage_lights", "media_player.living_room",
+    "media_player.kitchen", "media_player.upstairs", "media_player.living_room_tv",
+    "media_player.bedroom_tv", "todo.shopping_list", "button.fireplace_turn_on",
+    "button.fireplace_turn_off", "select.fireplace_heat_level"
+  ],
+  "read_prefixes": ["calendar.local_", "sensor.local_", "binary_sensor.smoke_"],
+  "denied_entities": ["climate.main_thermostat", "media_player.alarm_panel_tts"],
+  "denied_prefixes": ["switch.smoke_", "switch.alarm_panel_"],
+  "fireplace_on": "button.fireplace_turn_on",
+  "fireplace_off": "button.fireplace_turn_off",
+  "fireplace_level": "select.fireplace_heat_level",
+  "fireplace_heat_levels": ["Off", "Level 1", "Level 2", "Level 3", "Level 4", "Level 5", "Level 6"],
+  "aliases": {
+    "office light": "light.office",
+    "office fan": "fan.office",
+    "bedroom light": "light.bedroom",
+    "bedroom fan": "fan.bedroom",
+    "upstairs lights": "light.upstairs",
+    "downstairs lights": "light.downstairs",
+    "kitchen light": "switch.kitchen_main",
+    "main kitchen light": "switch.kitchen_main",
+    "kitchen under cupboard": "switch.kitchen_under_cupboard",
+    "under cupboard lights": "switch.kitchen_under_cupboard",
+    "utility lights": "switch.utility_lights",
+    "garage lights": "switch.garage_lights",
+    "living room sonos": "media_player.living_room",
+    "lounge speaker": "media_player.living_room",
+    "kitchen sonos": "media_player.kitchen",
+    "upstairs sonos": "media_player.upstairs",
+    "tv": "media_player.living_room_tv",
+    "living room tv": "media_player.living_room_tv",
+    "bedroom tv": "media_player.bedroom_tv"
+  },
+  "room_device_hints": {
+    "office": "light.office and fan.office",
+    "living_room": "light.downstairs, media_player.living_room, and media_player.living_room_tv",
+    "kitchen": "switch.kitchen_main (main), switch.kitchen_under_cupboard, and media_player.kitchen",
+    "bedroom": "light.bedroom and fan.bedroom",
+    "downstairs": "light.downstairs",
+    "stairs": "light.upstairs"
+  },
+  "device_cheatsheet": "Writable devices: light.office, fan.office, light.bedroom, fan.bedroom, light.upstairs, light.downstairs, switch.kitchen_main, switch.kitchen_under_cupboard, switch.utility_lights, switch.garage_lights, media_player.living_room, media_player.kitchen, media_player.upstairs, media_player.living_room_tv, media_player.bedroom_tv, todo.shopping_list, button.fireplace_turn_on, button.fireplace_turn_off, select.fireplace_heat_level",
+  "room_speakers": {
+    "living_room": "media_player.living_room",
+    "kitchen": "media_player.kitchen",
+    "upstairs": "media_player.upstairs"
+  }
+}
