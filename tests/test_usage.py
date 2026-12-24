@@ -1,4 +1,5 @@
 import asyncio
+import io
 import json
 import logging
 import os
@@ -80,8 +81,8 @@ def test_capped_cached_counts_do_not_discount_other_modalities_or_tool_tokens():
     assert record.cost_usd == Decimal("0.000311625")
 
 
-def _record(ended_at):
-    tracker = SessionUsageTracker("gemini-live-1", usd_to_gbp=1)
+def _record(ended_at, model="gemini-live-1"):
+    tracker = SessionUsageTracker(model, usd_to_gbp=1)
     tracker.record(types.UsageMetadata(response_token_count=100_000))
     return tracker.finish().model_copy(update={
         "ended_at": ended_at, "started_at": ended_at - timedelta(seconds=62), "duration_s": 62,
@@ -122,6 +123,55 @@ def test_ledger_atomic_persistence_and_calendar_aggregation(tmp_path, monkeypatc
     assert [r.ended_at for r in summary.recent] == sorted(endings, reverse=True)[:5]
     assert ledger.summarize(monthly_credit_gbp=1, now=now).remaining_credit_pct == 0
     assert ledger.summarize(monthly_credit_gbp=0, now=now).remaining_credit_pct == 0
+
+
+def test_recent_prefers_non_decisions_but_totals_include_every_record(tmp_path):
+    ledger = UsageLedger(tmp_path / "usage_ledger.json")
+    now = datetime(2026, 12, 19, 13, tzinfo=UTC)
+    decisions = [_record(now - timedelta(minutes=i), "models/Gemini-Decision-2") for i in range(6)]
+    for record in reversed(decisions):
+        ledger.append(record)
+    fallback = ledger.summarize(now=now)
+    assert fallback.recent == tuple(decisions[:5])
+
+    live = _record(now - timedelta(hours=1))
+    worker = _record(now - timedelta(hours=2), "gemini-3.1-flash-lite")
+    ledger.append(worker)
+    ledger.append(live)
+    summary = ledger.summarize(now=now)
+    assert summary.recent == (live, worker)
+    for totals in (summary.today, summary.this_month, summary.all_time):
+        assert totals.sessions == 8
+        assert totals.cost_gbp == fallback.today.cost_gbp + live.cost_gbp + worker.cost_gbp
+    assert ledger.format_report().splitlines()[0] == "Gemini usage & cost estimates"
+
+
+def test_request_url_logging_stays_muted_when_sdk_child_logger_enables_info(monkeypatch, caplog):
+    for name in ("httpx", "httpx2", "httpcore", "google_genai", "google.genai", "websockets", "aiohttp"):
+        logger = logging.getLogger(name)
+        # Restore the shared logging state afterwards, including any added handler.
+        for attr in ("level", "propagate", "handlers"):
+            value = getattr(logger, attr)
+            monkeypatch.setattr(logger, attr, value.copy() if attr == "handlers" else value)
+    cli._suppress_transport_logs()
+    # Pytest can attach its capture handler directly to non-propagating loggers;
+    # the CLI's handler is on the root logger.
+    output = io.StringIO()
+    handler = logging.StreamHandler(output)
+    root = logging.getLogger()
+    root.addHandler(handler)
+    try:
+        with caplog.at_level(logging.INFO):
+            logging.getLogger("httpx").info("HTTP Request: https://example.invalid/private-test-path")
+            logging.getLogger("httpx2").info("HTTP Request: https://example.invalid/private-test-path")
+            with caplog.at_level(logging.INFO, logger="google_genai._api_client"):
+                logging.getLogger("google_genai._api_client").info(
+                    "HTTP Request: https://example.invalid/private-test-path"
+                )
+            logging.getLogger("ha_voice.test").info("Application logs still work.")
+    finally:
+        root.removeHandler(handler)
+    assert output.getvalue() == "Application logs still work.\n"
 
 
 @pytest.mark.parametrize("broken", [b"not json", b"\xff", b"{}", b"[null, {}, 123]"])

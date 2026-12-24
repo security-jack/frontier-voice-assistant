@@ -325,6 +325,7 @@ class VoiceHubServer:
             if mcp_servers:
                 mcp_client = await stack.enter_async_context(McpHttpClient(mcp_servers))
                 self.mcp_router = McpLookupRouter(self.settings, mcp_client)
+                stack.push_async_callback(self.mcp_router.aclose)
                 log.info("Configured %d local MCP server(s).", len(mcp_servers))
             if self.settings.voice_id_required:
                 try:

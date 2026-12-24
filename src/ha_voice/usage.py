@@ -284,13 +284,16 @@ class UsageLedger:
         monthly = UsageTotals.from_records(this_month)
         credit = Decimal(str(monthly_credit_gbp))
         remaining = max(Decimal(0), (credit - monthly.cost_gbp) * 100 / credit) if credit > 0 else Decimal(0)
-        recent = sorted(records, key=lambda record: record.ended_at, reverse=True)[:5]
+        conversational = [
+            record for record in records if not record.model.rsplit("/", 1)[-1].casefold().startswith("gemini-decision-")
+        ]
+        recent = sorted(conversational or records, key=lambda record: record.ended_at, reverse=True)[:5]
         return UsageSummary(UsageTotals.from_records(today), monthly, UsageTotals.from_records(records),
                             month, credit, remaining, tuple(recent))
 
     def format_report(self, monthly_credit_gbp: float = 7.63) -> str:
         summary = self.summarize(monthly_credit_gbp)
-        lines = ["Gemini Live cost estimates"]
+        lines = ["Gemini usage & cost estimates"]
         for label, totals in (
             ("Today", summary.today), (f"This Month ({summary.month})", summary.this_month),
             ("All-Time", summary.all_time),

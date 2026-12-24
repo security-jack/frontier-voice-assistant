@@ -7,6 +7,7 @@ import logging
 import signal
 import stat
 import sys
+import time
 from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
@@ -17,6 +18,7 @@ import pytest
 from google.genai import types
 from pydantic import ValidationError
 
+from ha_voice import live_client, mcp_router
 from ha_voice.alarm_guard import AlarmGuard
 from ha_voice.config import Settings
 from ha_voice.live_client import LiveClient
@@ -680,7 +682,7 @@ class _FakeDecisions:
         self.responses = list(responses)
         self.calls: list[dict] = []
 
-    def create(self, **kwargs):
+    async def create(self, **kwargs):
         self.calls.append(kwargs)
         if not self.responses:
             raise AssertionError("Unexpected decisions.create call")
@@ -695,7 +697,7 @@ class _FakeModels:
         self.responses = list(responses)
         self.calls: list[dict] = []
 
-    def generate_content(self, **kwargs):
+    async def generate_content(self, **kwargs):
         record = dict(kwargs)
         if isinstance(record.get("contents"), list):
             record["contents"] = list(record["contents"])
@@ -712,6 +714,7 @@ class _FakeGenai:
     def __init__(self, decisions_responses=(), model_responses=()):
         self.decisions = _FakeDecisions(decisions_responses)
         self.models = _FakeModels(model_responses)
+        self.aio = self
 
 
 def _setup_router(
@@ -921,6 +924,7 @@ async def test_lookup_public_deals_multistep_worker_namespaced_calls_and_usage_l
     )
     assert result == {
         "ok": True,
+        "restricted": False,
         "untrusted_data": True,
         "answer": answer,
         "sources": ["hotukdeals"],
@@ -955,21 +959,20 @@ async def test_lookup_public_deals_multistep_worker_namespaced_calls_and_usage_l
     assert third_contents[-1].parts[0].function_response.name == "hotukdeals__get_vouchers"
 
     records = UsageLedger(settings.usage_ledger_path)._load()
-    assert [record.model for record in records] == [DECISION_MODEL, DECISION_MODEL, DECISION_MODEL, FAST_MODEL, DECISION_MODEL]
-    decision_record, _, _, worker_record, screen_record = records
+    assert [record.model for record in records] == [FAST_MODEL, DECISION_MODEL]
+    worker_record, decision_record = records
     decision_chars = (
         len(genai.decisions.calls[0]["input"]) + 400
         + 80 * len(genai.decisions.calls[0]["questions"])
     )
-    decision_tokens = max(1, decision_chars // 4)
+    decision_tokens = max(1, decision_chars // 4) + sum(
+        max(1, (len(call["input"]) + 200) // 4) for call in genai.decisions.calls[1:]
+    )
     assert decision_record.cost_usd == (
         Decimal(decision_tokens) * MODEL_PRICING[DECISION_MODEL].text_input / Decimal(1_000_000)
     )
     assert decision_record.input_tokens["text"] == decision_tokens
-    screen_tokens = max(1, (len(answer) + 200) // 4)
-    assert screen_record.cost_usd == (
-        Decimal(screen_tokens) * MODEL_PRICING[DECISION_MODEL].text_input / Decimal(1_000_000)
-    )
+    assert decision_record.usage_events == 4
     assert worker_record.usage_events == 3
     assert worker_record.input_tokens == {"audio": 0, "text": 2700, "visual": 0}
     assert worker_record.output_tokens == {"audio": 0, "text": 400, "visual": 0}
@@ -1007,10 +1010,8 @@ async def test_lookup_worker_records_flash_lite_and_helium_pricing(
     assert result["ok"] is True
     assert result["model"] == expected_model
     records = UsageLedger(settings.usage_ledger_path)._load()
-    assert [record.model for record in records] == [
-        DECISION_MODEL, expected_model, DECISION_MODEL,
-    ]
-    worker = records[1]
+    assert [record.model for record in records] == [expected_model, DECISION_MODEL]
+    worker = records[0]
     assert worker.model == expected_model
     assert worker.cost_usd == expected_cost
     assert worker.input_tokens["text"] == 1000
@@ -1086,6 +1087,96 @@ async def test_screen_prompt_injection_fails_closed_for_invalid_probability(tmp_
         decisions_responses=[{"is_injection": {"noul": prob}}],
     )
     assert await router.screen_prompt_injection("Sample external result") == (True, 1.0)
+
+
+@pytest.mark.parametrize(("bad_chunk", "expected"), [(0.8, 0.8), (RuntimeError("fixture"), 1.0)])
+async def test_screening_checks_all_chunks_concurrently_and_fails_closed(tmp_path, monkeypatch, bad_chunk, expected):
+    router, _, genai, *_ = _setup_router(tmp_path, _single_category_servers())
+    monkeypatch.setattr(mcp_router, "_SCREEN_CHUNK_CHARS", 4)
+    entered = set()
+    both = asyncio.Event()
+
+    async def decide(*, input, **_kwargs):
+        entered.add(input)
+        if len(entered) == 2:
+            both.set()
+        await both.wait()
+        result = bad_chunk if input == "BBBB" else 0.1
+        if isinstance(result, Exception):
+            raise result
+        return {"is_injection": {"noul": result}}
+
+    monkeypatch.setattr(genai.decisions, "create", decide)
+    assert await asyncio.wait_for(router.screen_prompt_injection("AAAABBBB"), 1) == (True, expected)
+    assert entered == {"AAAA", "BBBB"}
+
+
+async def test_worker_executes_and_screens_parallel_calls_then_applies_budget_in_call_order(tmp_path, monkeypatch):
+    servers = {"deals": _server_config("deals")}
+    router, mcp_client, genai, *_ = _setup_router(
+        tmp_path, servers, tools={"deals": (_tool("deals", "get_first"), _tool("deals", "get_second"))},
+        decisions_responses=[_route_answers("deals", 0.1), {"is_injection": {"noul": 0.0}}],
+        model_responses=[
+            _decision_response(calls=[_call("deals__get_first"), _call("deals__get_second")]),
+            _decision_response(text="Research complete."),
+        ],
+    )
+    monkeypatch.setattr(mcp_router, "MAX_CUMULATIVE_TOOL_CHARS", 6)
+    second_done = asyncio.Event()
+    screens_started = set()
+    both_screens = asyncio.Event()
+
+    async def fake_call(_srv, name, _args, *, allow_write, before_call):
+        assert not allow_write and before_call()
+        if name == "get_first":
+            await second_done.wait()
+            return {"ok": True, "content": "FIRST"}
+        second_done.set()
+        return {"ok": True, "content": "SECOND"}
+
+    decide = genai.decisions.create
+
+    async def fake_screen(*, input, **kwargs):
+        if input in {"FIRST", "SECOND"}:
+            screens_started.add(input)
+            if len(screens_started) == 2:
+                both_screens.set()
+            await both_screens.wait()
+            return {"is_injection": {"noul": 0.0}}
+        return await decide(input=input, **kwargs)
+
+    monkeypatch.setattr(mcp_client, "call_tool", fake_call)
+    monkeypatch.setattr(genai.decisions, "create", fake_screen)
+    result = await asyncio.wait_for(router.lookup("Any deals?", room="kitchen", alarm_allows=lambda: True), 1)
+    assert result["ok"] is True
+    responses = [part.function_response for part in genai.models.calls[1]["contents"][-1].parts]
+    assert [response.name for response in responses] == ["deals__get_first", "deals__get_second"]
+    assert [response.response["content"] for response in responses] == ["FIRST", "S"]
+    assert genai.models.calls[0]["config"].max_output_tokens == 700
+
+
+@pytest.mark.parametrize("change_during_verify", [False, True])
+async def test_restricted_router_checks_turn_before_and_after_voice_verification(tmp_path, change_during_verify):
+    servers = {"pi_health": _server_config("pi_health", "pi", access="admin", untrusted_external=False)}
+    router, mcp_client, genai, *_ = _setup_router(
+        tmp_path, servers, decisions_responses=[_route_answers("pi", 0.1)],
+    )
+    current = change_during_verify
+
+    async def verify(high):
+        nonlocal current
+        assert high and current
+        current = False
+        return VoiceVerdict(True, "fixture_admin", 0.9, 5.0, "matched", tier="high")
+
+    verification = AsyncMock(side_effect=verify)
+    result = await router.lookup(
+        "How is the host doing?", room="kitchen", alarm_allows=lambda: True, verify_speaker=verification,
+        speaker_roles=ROLES, still_current=lambda: current, is_cancelled=lambda: False,
+    )
+    assert result == {"ok": False, "error": "Voice turn is no longer active."}
+    assert verification.await_count == int(change_during_verify)
+    assert not mcp_client.list_calls and not genai.models.calls
 
 
 async def test_external_is_error_content_is_never_forwarded_to_worker(tmp_path):
@@ -1409,7 +1500,7 @@ class _FakeMcpRouter:
         self.anylist_add_item = AsyncMock(return_value={"ok": True, "content": "added"})
         self.lookup = AsyncMock(return_value={
             "ok": True, "answer": "Coffee deal", "sources": ["hotukdeals"],
-            "model": FAST_MODEL, "untrusted_data": True,
+            "model": FAST_MODEL, "untrusted_data": True, "restricted": False,
         })
 
 
@@ -1431,6 +1522,8 @@ async def _make_live(
         completed_verdict=Mock(return_value=None),
         verify_for_action=AsyncMock(return_value=verdict),
         clear_grace=Mock(),
+        reset_turn=Mock(),
+        feed_pcm16=Mock(),
     )
     live = LiveClient(
         settings, ha, alarm_guard=guard, voice_verifier=verifier, mcp_router=router,
@@ -1441,6 +1534,195 @@ async def _make_live(
 async def _close_live(live: LiveClient) -> None:
     await live.timers.aclose()
     await live.reminders.aclose()
+
+
+class _LookupSession:
+    def __init__(self):
+        self.messages = asyncio.Queue()
+        self.responses = asyncio.Queue()
+        self.mic_sent = asyncio.Event()
+
+    async def receive(self):
+        while True:
+            yield await self.messages.get()
+
+    async def send_realtime_input(self, **_kwargs):
+        self.mic_sent.set()
+
+    async def send_tool_response(self, *, function_responses):
+        for response in function_responses:
+            self.responses.put_nowait(response)
+
+    def calls(self, *calls):
+        self.messages.put_nowait(types.LiveServerMessage(tool_call=types.LiveServerToolCall(function_calls=list(calls))))
+
+
+def _lookup_audio():
+    return SimpleNamespace(
+        mic_queue=asyncio.Queue(), output_pending=lambda: False, last_speech_time=lambda: 0.0,
+        clear_output=Mock(),
+    )
+
+
+async def test_live_public_lookup_does_not_block_batch_or_drop_answer_on_new_speech(tmp_path):
+    router = _FakeMcpRouter()
+    live, _guard, _, ha, _ = await _make_live(tmp_path, voice_id_enabled=False, router=router)
+    session, audio = _LookupSession(), _lookup_audio()
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def home_summary():
+        await started.wait()
+        return {"fixture_count": 1}
+
+    async def lookup(_question, *, still_current, is_cancelled, **_kwargs):
+        assert still_current() and not is_cancelled()
+        started.set()
+        await release.wait()
+        assert not still_current() and not is_cancelled()
+        return {"ok": True, "restricted": False, "answer": "The lookup is complete."}
+
+    router.lookup.side_effect = lookup
+    ha.get_home_summary.side_effect = home_summary
+    running = asyncio.create_task(live._session(session, audio))
+    try:
+        session.calls(
+            types.FunctionCall(id="state", name="ha_list_home_summary"),
+            types.FunctionCall(id="lookup", name="mcp_lookup", args={"question": "Any deals?"}),
+        )
+        await asyncio.wait_for(started.wait(), 1)
+        response = await asyncio.wait_for(session.responses.get(), 1)
+        assert response.id == "state" and response.scheduling is None
+        assert response.response == {"fixture_count": 1}
+        session.messages.put_nowait(types.LiveServerMessage(server_content=types.LiveServerContent(turn_complete=True)))
+        # Acknowledge the completed model turn before providing another utterance.
+        await asyncio.sleep(0)
+        audio.mic_queue.put_nowait((b"\x00\x08" * 800, time.monotonic()))
+        await asyncio.wait_for(session.mic_sent.wait(), 1)
+        release.set()
+        response = await asyncio.wait_for(session.responses.get(), 1)
+        assert response.id == "lookup"
+        assert response.scheduling == types.FunctionResponseScheduling.WHEN_IDLE
+        assert response.response == {"ok": True, "answer": "The lookup is complete."}
+        session.calls(types.FunctionCall(name="end_session"))
+        assert await asyncio.wait_for(running, 1) == "end_session"
+    finally:
+        running.cancel()
+        await asyncio.gather(running, return_exceptions=True)
+        await _close_live(live)
+
+
+@pytest.mark.parametrize("stop", ["cancel", "alarm", "end"])
+async def test_live_lookups_are_cancelled_on_server_cancel_alarm_or_session_end(tmp_path, stop):
+    router = _FakeMcpRouter()
+    live, guard, _, _, _ = await _make_live(tmp_path, voice_id_enabled=False, router=router)
+    session, audio = _LookupSession(), _lookup_audio()
+    started, cancelled = asyncio.Event(), asyncio.Event()
+
+    async def lookup(*_args, **_kwargs):
+        started.set()
+        try:
+            await asyncio.Future()
+        finally:
+            cancelled.set()
+
+    router.lookup.side_effect = lookup
+    running = asyncio.create_task(live._session(session, audio))
+    try:
+        session.calls(types.FunctionCall(id="lookup", name="mcp_lookup"))
+        await asyncio.wait_for(started.wait(), 1)
+        if stop == "cancel":
+            session.messages.put_nowait(types.LiveServerMessage(
+                tool_call_cancellation=types.LiveServerToolCallCancellation(ids=["lookup"]),
+            ))
+            await asyncio.wait_for(cancelled.wait(), 1)
+            assert not running.done()
+            session.calls(types.FunctionCall(id="end", name="end_session"))
+        elif stop == "alarm":
+            await guard._update("armed_away", connected=True)
+        else:
+            session.calls(types.FunctionCall(id="end", name="end_session"))
+        assert await asyncio.wait_for(running, 1) == ("alarm_locked" if stop == "alarm" else "end_session")
+        assert cancelled.is_set()
+        while not session.responses.empty():
+            assert session.responses.get_nowait().id != "lookup"
+    finally:
+        running.cancel()
+        await asyncio.gather(running, return_exceptions=True)
+        await _close_live(live)
+
+
+async def test_live_background_lookup_suspends_silence_timeout(tmp_path, monkeypatch):
+    router = _FakeMcpRouter()
+    live, _, _, _, _ = await _make_live(tmp_path, voice_id_enabled=False, router=router)
+    session, audio = _LookupSession(), _lookup_audio()
+    now = 100.0
+    monkeypatch.setattr(live_client, "time", SimpleNamespace(monotonic=lambda: now, perf_counter=time.perf_counter))
+    started, release, watchdog_checked = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def lookup(*_args, **_kwargs):
+        started.set()
+        await release.wait()
+        return {"ok": True, "restricted": False, "answer": "Done."}
+
+    def last_speech():
+        if now > 100.0:
+            watchdog_checked.set()
+        return 100.0
+
+    audio.last_speech_time = last_speech
+    router.lookup.side_effect = lookup
+    running = asyncio.create_task(live._session(session, audio))
+    try:
+        session.calls(types.FunctionCall(id="lookup", name="mcp_lookup"))
+        await asyncio.wait_for(started.wait(), 1)
+        now += live.settings.silence_timeout_seconds + 1
+        await asyncio.wait_for(watchdog_checked.wait(), 1)
+        assert not running.done()
+        release.set()
+        assert (await asyncio.wait_for(session.responses.get(), 1)).id == "lookup"
+        session.calls(types.FunctionCall(name="end_session"))
+        assert await asyncio.wait_for(running, 1) == "end_session"
+    finally:
+        running.cancel()
+        await asyncio.gather(running, return_exceptions=True)
+        await _close_live(live)
+
+
+async def test_live_rechecks_restricted_result_after_waiting_for_send_lock(tmp_path):
+    router = _FakeMcpRouter()
+    live, _, _, _, _ = await _make_live(tmp_path, voice_id_enabled=False, router=router)
+    session, audio = _LookupSession(), _lookup_audio()
+    release_lock, lookup_done, interrupted = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    audio.clear_output = interrupted.set
+
+    async def hold_send_lock(**_kwargs):
+        session.mic_sent.set()
+        await release_lock.wait()
+
+    async def lookup(*_args, still_current, **_kwargs):
+        assert still_current()
+        lookup_done.set()
+        return {"ok": True, "restricted": True, "answer": "Restricted fixture."}
+
+    session.send_realtime_input = hold_send_lock
+    router.lookup.side_effect = lookup
+    running = asyncio.create_task(live._session(session, audio))
+    try:
+        audio.mic_queue.put_nowait((b"\0" * 1600, time.monotonic()))
+        await asyncio.wait_for(session.mic_sent.wait(), 1)
+        session.calls(types.FunctionCall(id="lookup", name="mcp_lookup"))
+        await asyncio.wait_for(lookup_done.wait(), 1)
+        session.messages.put_nowait(types.LiveServerMessage(server_content=types.LiveServerContent(interrupted=True)))
+        await asyncio.wait_for(interrupted.wait(), 1)
+        release_lock.set()
+        session.calls(types.FunctionCall(id="end", name="end_session"))
+        assert await asyncio.wait_for(running, 1) == "end_session"
+        assert (await asyncio.wait_for(session.responses.get(), 1)).id == "end"
+        assert session.responses.empty()
+    finally:
+        running.cancel()
+        await asyncio.gather(running, return_exceptions=True)
+        await _close_live(live)
 
 
 async def test_live_config_only_declares_mcp_tools_when_router_present(tmp_path):
@@ -1456,10 +1738,14 @@ async def test_live_config_only_declares_mcp_tools_when_router_present(tmp_path)
     live_with = LiveClient(settings, None, mcp_router=router)
     try:
         config = live_with._config()
+        declarations = {tool.name: tool for tool in config.tools[0].function_declarations}
         names = {tool.name for tool in config.tools[0].function_declarations}
         assert {"anylist_read", "anylist_add_item", "mcp_lookup"} <= names
+        assert declarations["mcp_lookup"].behavior == types.Behavior.NON_BLOCKING
+        assert all(decl.behavior is None for name, decl in declarations.items() if name != "mcp_lookup")
         assert "AnyList" in config.system_instruction
-        assert "mcp_lookup" in config.system_instruction
+        assert "mcp_lookup runs asynchronously in the background" in config.system_instruction
+        assert "3 to 6 sentences" in config.system_instruction
     finally:
         await _close_live(live_with)
 

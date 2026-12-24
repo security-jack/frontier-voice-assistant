@@ -202,6 +202,7 @@ async def _run(args: argparse.Namespace, settings: Settings) -> int:
         if mcp_servers:
             mcp_client = await stack.enter_async_context(McpHttpClient(mcp_servers))
             mcp_router = McpLookupRouter(settings, mcp_client)
+            stack.push_async_callback(mcp_router.aclose)
         guard = AlarmGuard(settings, telemetry=telemetry) if settings.alarm_guard_required else None
         timers = TimerManager(on_expire=lambda timer: live.play_timer_alert(timer), known_rooms=settings.house_config.rooms)
         reminders = ReminderManager(
@@ -303,6 +304,17 @@ async def _voice_sample(
     return 0 if passed else 1
 
 
+def _suppress_transport_logs() -> None:
+    # Both HTTPX backends log full request URLs. Gemini can use httpx2, which
+    # has a separate logger. Stop child records bypassing the parent level, too.
+    for name in ("httpx", "httpx2", "httpcore", "google_genai", "google.genai", "websockets", "aiohttp"):
+        logger = logging.getLogger(name)
+        logger.setLevel(logging.CRITICAL)
+        logger.propagate = False
+        if not any(isinstance(handler, logging.NullHandler) for handler in logger.handlers):
+            logger.addHandler(logging.NullHandler())
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(prog="ha-voice", description="Jabra Home Assistant voice prototype")
     actions = parser.add_mutually_exclusive_group(required=True)
@@ -366,9 +378,7 @@ def main() -> int:
     if args.wake_threshold is not None and not 0 <= args.wake_threshold <= 1:
         parser.error("--wake-threshold must be between 0 and 1")
     logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
-    # Third-party HTTP/SDK logs can include request URLs and other private details.
-    for name in ("httpx", "httpcore", "google_genai", "google.genai", "websockets"):
-        logging.getLogger(name).setLevel(logging.CRITICAL)
+    _suppress_transport_logs()
     try:
         if args.list_devices:
             devices = list_audio_devices()
