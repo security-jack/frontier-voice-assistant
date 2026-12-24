@@ -92,9 +92,11 @@ def make_sleep_chime() -> bytes:
 
 
 def make_timer_chime(path: Path | None = None) -> bytes:
-    """Load an optional pre-rendered 24 kHz mono PCM16 WAV; otherwise stay silent."""
+    """Load an optional 24 kHz mono PCM16 WAV, or synthesize a 3-pulse timer alert."""
     if path is None:
-        return b""
+        pulse = _chime((659, 988), 0.24, 0.20)
+        gap = b"\x00\x00" * round(PLAY_RATE * 0.16)
+        return pulse + gap + pulse + gap + pulse
     try:
         with wave.open(str(path), "rb") as sound:
             frames = sound.getnframes()

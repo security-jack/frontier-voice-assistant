@@ -144,6 +144,8 @@ class EsphomeAudioBridge:
         if not pcm24k_bytes or len(pcm24k_bytes) % 2 or not self._allowed():
             return
         available = _MAX_OUTPUT_CHUNKS - len(self._outbound)
+        if available <= 0:
+            return
         # Clip the input before resampling so a single frame cannot defeat the bound.
         pcm = resample_pcm16(pcm24k_bytes[:available * _CHUNK_BYTES * PLAY_RATE // MIC_RATE], PLAY_RATE, MIC_RATE)
         for start in range(0, len(pcm), _CHUNK_BYTES):
