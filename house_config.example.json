@@ -1,4 +1,7 @@
 {
+  "timezone": "Europe/London",
+  "reminder_notify_service": "",
+  "speaker_notify_services": {},
   "write_entities": [
     "light.office", "fan.office", "light.bedroom", "fan.bedroom",
     "light.upstairs", "light.downstairs", "switch.kitchen_main", "switch.kitchen_under_cupboard",

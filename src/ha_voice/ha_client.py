@@ -8,7 +8,8 @@ from typing import TYPE_CHECKING, Any
 import httpx
 
 from .config import Settings
-from .house_config import DEFAULT_HOUSE, HouseConfig
+from .house_config import DEFAULT_HOUSE, NOTIFY_SERVICE, HouseConfig
+from .reminders import printable_text
 from .safety import SafetyDecision, check_read_allowed, check_write_allowed
 
 if TYPE_CHECKING:
@@ -127,6 +128,26 @@ class HomeAssistantClient:
 
     async def __aexit__(self, *exc: object) -> None:
         await self._http.aclose()
+
+    async def send_reminder_notification(self, service: str, *, title: str, message: str) -> dict[str, Any]:
+        if (not isinstance(service, str) or not NOTIFY_SERVICE.fullmatch(service)
+                or service not in self._house.allowed_notify_services):
+            return {"ok": False, "error": "Notification service is not on the allowlist."}
+        if not self._dry_run:
+            payload = {"title": printable_text(title, 60), "message": printable_text(message, 200)}
+            try:
+                async with asyncio.timeout(5):
+                    (await self._http.post(f"/api/services/notify/{service.split('.', 1)[1]}", json=payload)).raise_for_status()
+            except (httpx.HTTPError, TimeoutError):
+                return {"ok": False, "error": "Home Assistant notification failed."}
+        return {"ok": True, "dry_run": self._dry_run, "service": service}
+
+    async def notify_reminder(self, speaker: str, *, title: str, message: str) -> None:
+        service = self._house.notify_service_for_speaker(speaker)
+        if not service:
+            log.warning("Reminder notification is not configured.")
+        elif not (await self.send_reminder_notification(service, title=title, message=message))["ok"]:
+            log.warning("Reminder notification could not be delivered.")
 
     async def control_entity(
         self, entity_id: str, action: str, params: dict[str, Any] | None = None,

@@ -23,3 +23,4 @@ services:
       PYTHONUNBUFFERED: "1"
       DEBUG_LOG_PATH: /app/state/debug_telemetry.jsonl
       USAGE_LEDGER_PATH: /app/state/usage_ledger.json
+      REMINDERS_PATH: /app/state/reminders.json

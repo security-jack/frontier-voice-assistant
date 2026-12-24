@@ -67,7 +67,7 @@ async def test_live_loop_handles_turn_boundaries_camera_barge_in_and_end(tmp_pat
         monkeypatch.setattr(ha, "get_state", get_state)
         live = LiveClient(settings, ha)
         config = live._config()
-        assert len(config.tools[0].function_declarations) == 8
+        assert len(config.tools[0].function_declarations) == 11
         audio.mic_queue.put_nowait((b"\0" * 1600, time.monotonic()))
         await asyncio.wait_for(live._session(FakeSession(), audio), timeout=2)
         get_state.assert_not_awaited()

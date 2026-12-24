@@ -9,10 +9,11 @@ from .house_config import KNOWN_ROOMS as KNOWN_ROOMS
 OFFICE_ROOMS = frozenset({"office"})
 OFFICE_ONLY_TOOLS = frozenset({"gmail_search", "gmail_read_message", "gmail_create_draft", "calendar_list_events"})
 TIMER_ACTION_TOOLS = frozenset({"timer_set", "timer_cancel"})
+REMINDER_ACTION_TOOLS = frozenset({"reminder_set", "reminder_cancel"})
 BASE_TOOLS = frozenset({
     "ha_control_entity", "ha_get_state", "ha_list_home_summary", "ha_get_camera_snapshot", "end_session",
-    "timer_list",
-}) | TIMER_ACTION_TOOLS
+    "timer_list", "reminder_list",
+}) | TIMER_ACTION_TOOLS | REMINDER_ACTION_TOOLS
 
 
 class UnknownRoomError(ValueError):
@@ -67,6 +68,10 @@ def authorize_action(
     if tool_name in TIMER_ACTION_TOOLS:
         if role not in {"admin", "household"} or tier not in {"high", "grace"}:
             return PolicyDecision(False, "Changing timers requires a verified household speaker.")
+        return PolicyDecision(True, "")
+    if tool_name in REMINDER_ACTION_TOOLS:
+        if role not in {"admin", "household"} or tier not in {"high", "grace"}:
+            return PolicyDecision(False, "Changing reminders requires a verified household speaker.")
         return PolicyDecision(True, "")
     if tool_name == "ha_control_entity":
         fireplace = entity_id in house.fireplace_entities

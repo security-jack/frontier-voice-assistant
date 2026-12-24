@@ -22,16 +22,18 @@ from .audio import MIC_RATE, AudioEngine
 from .config import Settings
 from .ota import MAX_OTA_WHEEL_BYTES, OTA_RESTART_EXIT_CODE, OtaError, OtaSlotManager, parse_version, verify_ota_manifest
 from .satellite_protocol import (
-    AUDIO_DOWN, AUDIO_UP, MAX_AUDIO_FRAME, OTA_CHUNK, WIRE_LOGGER, decode_control, encode_control,
+    AUDIO_ANNOUNCEMENT, AUDIO_DOWN, AUDIO_UP, MAX_AUDIO_FRAME, OTA_CHUNK, WIRE_LOGGER, decode_control, encode_control,
     make_client_ssl_context, pack_audio, unpack_audio, unpack_ota_chunk,
 )
 from .telemetry import TelemetryRecorder, pcm_stats
+from .tts import MAX_ALERT_PCM_BYTES
 from .wake_word import (
     WakeWordDetector, drain_cooldown, make_sleep_chime, make_timer_chime, make_wake_chime, wait_for_wake_word,
 )
 
 log = logging.getLogger(__name__)
 _OTA_FAILURE_BACKOFF_S = 300.0
+_ANNOUNCEMENT_CONTROLS = ("announcement_start", "announcement_end")
 
 
 class _NoRedirect(connect):
@@ -65,6 +67,8 @@ class SatelliteClient:
         self._ota_retry_after: dict[tuple[int, int, int], float] = {}
         self._wake_chime_enabled = settings.wake_chime_enabled
         self._timer_playing = False
+        self._announcement: bytearray | None = None
+        self._announcement_size = 0
 
     async def run(self) -> int:
         settings = self.settings
@@ -102,6 +106,7 @@ class SatelliteClient:
                     ) as socket:
                         await _send(socket, encode_control(
                             "hello", version=__version__, protocol=PROTOCOL_VERSION, timer_alerts=True, output_end=True,
+                            announcements=True,
                         ))
                         offer = None
                         if slots is not None and not confirmed:
@@ -120,6 +125,7 @@ class SatelliteClient:
                 finally:
                     audio.clear_output()
                     self._timer_playing = False
+                    self._announcement = None
                     detector.reset()
                 if connected_at is not None and time.monotonic() - connected_at >= 15:
                     delay = 1.0
@@ -179,7 +185,13 @@ class SatelliteClient:
         self, frame: str | bytes, audio: AudioEngine, detector: WakeWordDetector, *, allow_timer: bool = True,
     ) -> dict[str, Any] | None:
         if isinstance(frame, bytes):
-            if frame and frame[0] == AUDIO_DOWN:
+            if frame and frame[0] == AUDIO_ANNOUNCEMENT:
+                _, pcm = unpack_audio(frame)
+                if allow_timer and self._announcement is not None:
+                    if len(self._announcement) + len(pcm) > self._announcement_size:
+                        raise ValueError("Announcement exceeded its declared size.")
+                    self._announcement.extend(pcm)
+            elif frame and frame[0] == AUDIO_DOWN:
                 unpack_audio(frame)
             elif frame and frame[0] == OTA_CHUNK:
                 unpack_ota_chunk(frame)
@@ -190,6 +202,18 @@ class SatelliteClient:
         kind = message.get("type")
         if kind == "clear_output":
             self._clear_output(audio)
+        elif kind == "announcement_start":
+            size = message.get("size")
+            if type(size) is not int or not 0 < size <= MAX_ALERT_PCM_BYTES or size % 2:
+                raise ValueError("Invalid announcement size.")
+            self._announcement = bytearray() if allow_timer else None
+            self._announcement_size = size
+        elif kind == "announcement_end":
+            pcm_buffer, self._announcement = self._announcement, None
+            if allow_timer and pcm_buffer is not None and len(pcm_buffer) == self._announcement_size:
+                self._clear_output(audio)
+                audio.enqueue_announcement(bytes(pcm_buffer))
+                self._timer_playing = True
         elif kind == "config":
             self._apply_config(detector, message)
         elif kind == "ota_available":
@@ -224,6 +248,7 @@ class SatelliteClient:
             await asyncio.gather(drain, incoming, return_exceptions=True)
 
     def _clear_output(self, audio: AudioEngine) -> None:
+        self._announcement = None
         if self._timer_playing:
             self._stop_timer_audio(audio)
         else:
@@ -262,6 +287,9 @@ class SatelliteClient:
                 await _send(socket, encode_control("wake", rms=rms, prob=prob))
                 while True:
                     raw = await socket.recv()
+                    if isinstance(raw, bytes) and raw and raw[0] == AUDIO_ANNOUNCEMENT:
+                        unpack_audio(raw)
+                        continue
                     if not isinstance(raw, str):
                         raise ValueError("Expected a satellite session decision.")
                     decision = decode_control(raw)
@@ -271,6 +299,7 @@ class SatelliteClient:
                         self._apply_config(detector, decision)
                     elif decision.get("type") in (
                         "ota_available", "ota_begin", "ota_end", "ota_abort", "ota_denied", "timer_alert", "output_end",
+                        *_ANNOUNCEMENT_CONTROLS,
                     ):
                         continue
                     elif decision.get("type") == "session_end":
@@ -300,6 +329,8 @@ class SatelliteClient:
                 frame = await socket.recv()
                 if isinstance(frame, bytes):
                     direction, pcm = unpack_audio(frame)
+                    if direction == AUDIO_ANNOUNCEMENT:
+                        continue
                     if direction != AUDIO_DOWN:
                         raise ValueError("Expected playback PCM.")
                     audio.enqueue_output(pcm)
@@ -313,6 +344,7 @@ class SatelliteClient:
                     self._apply_config(detector, message)
                 elif message.get("type") in (
                     "ota_available", "ota_begin", "ota_end", "ota_abort", "ota_denied", "timer_alert",
+                    *_ANNOUNCEMENT_CONTROLS,
                 ):
                     continue
                 elif message.get("type") == "session_end":
@@ -464,6 +496,7 @@ class SatelliteClient:
             initial_offer = await self._cooldown(socket, audio, detector)
 
     def _stop_timer_audio(self, audio: AudioEngine) -> None:
+        self._announcement = None
         if self._timer_playing:
             self._timer_playing = False
             audio.clear_output()

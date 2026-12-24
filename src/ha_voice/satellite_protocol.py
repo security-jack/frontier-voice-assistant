@@ -26,6 +26,7 @@ from .policy import KNOWN_ROOMS, normalize_room
 AUDIO_UP = 0x01
 AUDIO_DOWN = 0x02
 OTA_CHUNK = 0x03
+AUDIO_ANNOUNCEMENT = 0x04
 MAX_OTA_CHUNK = 32 * 1024
 MAX_AUDIO_FRAME = 64 * 1024
 MAX_AUDIO_PCM = (MAX_AUDIO_FRAME - 1) & ~1
@@ -37,7 +38,7 @@ WIRE_LOGGER.disabled = True
 
 
 def _validate_audio(direction: int, size: int) -> None:
-    if type(direction) is not int or direction not in (AUDIO_UP, AUDIO_DOWN):
+    if type(direction) is not int or direction not in (AUDIO_UP, AUDIO_DOWN, AUDIO_ANNOUNCEMENT):
         raise ValueError("Unknown audio direction.")
     if not 0 < size <= MAX_AUDIO_PCM or size % 2:
         raise ValueError("Invalid PCM16 frame size.")

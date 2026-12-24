@@ -19,6 +19,7 @@ from .hub_server import VoiceHubServer
 from .live_client import LiveClient, list_live_models
 from .ota import OtaError, OtaSlotManager, build_ota_release, init_ota_keys
 from .policy import UnknownRoomError, normalize_room
+from .reminders import ReminderManager
 from .satellite_client import SatelliteClient
 from .satellite_protocol import SatelliteRegistry, init_hub_tls
 from .telemetry import TelemetryRecorder, pcm_stats
@@ -181,10 +182,18 @@ async def _run(args: argparse.Namespace, settings: Settings) -> int:
         google = await stack.enter_async_context(GoogleWorkspaceClient(settings))
         guard = AlarmGuard(settings, telemetry=telemetry) if settings.alarm_guard_required else None
         timers = TimerManager(on_expire=lambda timer: live.play_timer_alert(timer), known_rooms=settings.house_config.rooms)
-        live = LiveClient(settings, ha, google=google, alarm_guard=guard, telemetry=telemetry, timers=timers)
+        reminders = ReminderManager(
+            settings.reminders_path, on_due=lambda reminder: live.play_reminder_alert(reminder),
+            known_rooms=settings.house_config.rooms, timezone_name=settings.house_config.timezone,
+        )
+        live = LiveClient(
+            settings, ha, google=google, alarm_guard=guard, telemetry=telemetry, timers=timers, reminders=reminders,
+        )
         stack.push_async_callback(timers.aclose)
+        stack.push_async_callback(reminders.aclose)
         if guard is not None:
             await stack.enter_async_context(guard)
+        await reminders.start()
         await live.prepare_voice_id()
         if live.voice_verifier is not None:
             stack.callback(live.voice_verifier.close)
@@ -198,8 +207,7 @@ async def _run(args: argparse.Namespace, settings: Settings) -> int:
             while True:
                 _print_listening(detector)
                 await wait_for_wake_word(audio, detector, alarm_allows=alarm_allows, telemetry=telemetry)
-                if settings.timer_chime_path is not None:
-                    audio.clear_output()
+                audio.clear_output()
                 ignore_voice_before_ts = 0.0
                 if wake_chime:
                     audio.enqueue_output(wake_chime)

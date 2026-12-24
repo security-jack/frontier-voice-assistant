@@ -636,11 +636,13 @@ async def test_hub_timer_expiry_uses_esphome_chime_when_no_websocket_satellite_e
     hub, settings = _make_hub(tmp_path)
     chimes = []
 
-    async def play_timer_chime(room, pcm):
+    async def play_announcement(room, pcm):
         chimes.append((room, pcm))
+        return True
 
     hub.esphome = SimpleNamespace(
-        connected_count=1, clear_timer_chimes=Mock(), play_timer_chime=play_timer_chime,
+        connected_count=1, connected_rooms=frozenset({"kitchen"}),
+        clear_timer_chimes=Mock(), play_timer_chime=play_announcement, play_announcement=play_announcement,
     )
     await hub.alarm_guard._update("disarmed", connected=True)
     try:

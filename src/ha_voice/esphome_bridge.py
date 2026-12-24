@@ -18,7 +18,7 @@ from typing import TYPE_CHECKING
 from aioesphomeapi import APIClient, APIConnectionError, ReconnectLogic, VoiceAssistantAudioSettings
 from aioesphomeapi import VoiceAssistantEventType as Event
 
-from .audio import MIC_RATE, PLAY_RATE, is_voiced, resample_pcm16
+from .audio import MAX_CLIP_SECONDS, MIC_RATE, PLAY_RATE, is_voiced, resample_pcm16
 from .policy import KNOWN_ROOMS, normalize_room
 
 if TYPE_CHECKING:
@@ -219,21 +219,36 @@ class EsphomeAudioBridge:
     def last_speech_time(self) -> float:
         return self._last_speech
 
-    async def play_timer_chime(self, pcm24k_bytes: bytes) -> None:
-        if not pcm24k_bytes or len(pcm24k_bytes) % 2 or self._running or not self._allowed():
-            return
+    async def play_announcement(self, pcm24k_bytes: bytes) -> bool:
+        if (not pcm24k_bytes or len(pcm24k_bytes) % 2 or len(pcm24k_bytes) > MAX_CLIP_SECONDS * PLAY_RATE * 2
+                or self._running or not self._allowed()):
+            return False
         alert = self._timer_run = object()
         self._running = True
         try:
+            pcm = resample_pcm16(pcm24k_bytes, PLAY_RATE, MIC_RATE)
             self._send_event(Event.VOICE_ASSISTANT_RUN_START, None)
-            self.enqueue_output(pcm24k_bytes)
-            self.finish_response()
-            if self._output_task is not None:
-                # Clearing playback cancels the child, not the caller.
-                await asyncio.gather(self._output_task, return_exceptions=True)
+            self._send_event(Event.VOICE_ASSISTANT_TTS_STREAM_START, None)
+            self._streaming = True
+            # Pace complete clips directly, rather than truncating them to the
+            # bounded live-response backlog.
+            for start in range(0, len(pcm), _CHUNK_BYTES):
+                if self._timer_run is not alert or not self._streaming or not self._allowed():
+                    return False
+                chunk = pcm[start:start + _CHUNK_BYTES]
+                self._send_audio(chunk)
+                duration = len(chunk) / (2 * MIC_RATE)
+                self._playback_until = time.monotonic() + duration
+                await asyncio.sleep(duration)
+            return self._timer_run is alert and self._streaming and self._allowed()
+        except (APIConnectionError, OSError):
+            return False
         finally:
             if self._timer_run is alert:
                 self.end_run()
+
+    async def play_timer_chime(self, pcm24k_bytes: bytes) -> None:
+        await self.play_announcement(pcm24k_bytes)
 
 
 class _Peer:
@@ -314,6 +329,10 @@ class EsphomeSatelliteManager:
     def connected_count(self) -> int:
         return sum(peer.connected for peer in self._peers.values())
 
+    @property
+    def connected_rooms(self) -> frozenset[str]:
+        return frozenset(room for room, peer in self._peers.items() if peer.connected)
+
     async def start(self) -> None:
         for peer in self._peers.values():
             await peer.reconnect.start()
@@ -322,9 +341,13 @@ class EsphomeSatelliteManager:
         await asyncio.gather(*(peer.aclose() for peer in self._peers.values()), return_exceptions=True)
 
     async def play_timer_chime(self, room: str, pcm24k_bytes: bytes) -> None:
+        await self.play_announcement(room, pcm24k_bytes)
+
+    async def play_announcement(self, room: str, pcm24k_bytes: bytes) -> bool:
         peer = self._peers.get(room)
         if peer is not None and peer.connected and not peer._starting:
-            await peer.bridge.play_timer_chime(pcm24k_bytes)
+            return await peer.bridge.play_announcement(pcm24k_bytes)
+        return False
 
     def clear_timer_chimes(self) -> None:
         for peer in self._peers.values():

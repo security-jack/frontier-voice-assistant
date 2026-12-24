@@ -163,6 +163,7 @@ def test_live_config_non_office_hides_google_tools_and_includes_room_hint(room):
         "ha_control_entity", "ha_get_state", "ha_list_home_summary",
         "ha_get_camera_snapshot", "end_session",
         "timer_set", "timer_list", "timer_cancel",
+        "reminder_set", "reminder_list", "reminder_cancel",
     }
     assert f"Current room: {room}" in config.system_instruction
     assert ROOM_DEVICE_HINTS[room] in config.system_instruction
@@ -176,6 +177,7 @@ def test_live_config_office_exposes_google_tools_and_office_hint():
         "ha_control_entity", "ha_get_state", "ha_list_home_summary",
         "ha_get_camera_snapshot", "end_session",
         "timer_set", "timer_list", "timer_cancel",
+        "reminder_set", "reminder_list", "reminder_cancel",
     } | OFFICE_ONLY_TOOLS
     instruction = config.system_instruction
     assert "Current room: office" in instruction

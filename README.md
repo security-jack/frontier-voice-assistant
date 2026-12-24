@@ -235,13 +235,19 @@ than a simultaneous WebSocket wake with measured audio.
 The firmware must support native PCM playback while idle to use timer chimes,
 and must flush its speaker on stream end for immediate interruption.
 
-### Room timers and Sonos favourites
+### Room timers, reminders, and Sonos favourites
 
-Set, list or cancel timers by voice in any room. Timers are stored in memory,
-stay scoped to their originating room, and do not survive a restart. Timer tools
-and expiry alerts require confirmed disarmed alarm status. To enable audible alerts, set `TIMER_CHIME_PATH`
-on the local app, WebSocket satellite or hub (for ESPHome) to a pre-rendered
-24 kHz mono PCM16 WAV of up to three seconds. Without a file, expiry is silent.
+Set, list or cancel timers and reminders by voice in any room. Timers are stored in memory,
+stay scoped to their originating room, and play a chime (plus a Gemini `Aoede` spoken alert when
+labeled, with chime-only fallback if offline). Reminders persist in `REMINDERS_PATH`
+(`data/reminders.json` locally or `/app/state/reminders.json` in Docker), support wall-clock
+times in `timezone` (`Europe/London` by default) and `daily` / `weekdays` / `weekly` repeats,
+and can target a single room or `all`. When the Home Assistant alarm is armed (or the target
+room satellite is offline), reminders stay silent on speakers and fall back to an allowlisted
+Home Assistant mobile notification configured via `reminder_notify_service` or
+`speaker_notify_services` (e.g. `{"alice": "notify.mobile_app_phone"}`) in `data/house_config.json`.
+To customize the alert chime, set `TIMER_CHIME_PATH` to a pre-rendered 24 kHz mono PCM16 WAV
+of up to three seconds (otherwise a built-in chime is synthesized).
 
 For an allowlisted Sonos media player, ask to play a favourite by its exact
 name. The assistant can check Home Assistant's `source_list` first.

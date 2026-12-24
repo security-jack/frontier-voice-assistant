@@ -6,6 +6,7 @@ import hashlib
 import logging
 import math
 import time
+from collections.abc import Collection
 from contextlib import AsyncExitStack
 from dataclasses import dataclass, field
 from http import HTTPStatus
@@ -25,18 +26,22 @@ from .ha_client import HomeAssistantClient
 from .live_client import LiveClient
 from .ota import OtaError, load_hub_ota_release, open_ota_file, parse_version
 from .policy import normalize_room
+from .reminders import ReminderInfo, ReminderManager
 from .satellite_protocol import (
-    AUDIO_DOWN, AUDIO_UP, MAX_AUDIO_FRAME, MAX_AUDIO_PCM, MAX_OTA_CHUNK, WIRE_LOGGER, SatelliteRegistry,
+    AUDIO_ANNOUNCEMENT, AUDIO_DOWN, AUDIO_UP, MAX_AUDIO_FRAME, MAX_AUDIO_PCM, MAX_OTA_CHUNK, WIRE_LOGGER, SatelliteRegistry,
     decode_control, encode_control, make_server_ssl_context, pack_audio, pack_ota_chunk, unpack_audio,
 )
 from .telemetry import TelemetryRecorder
 from .timers import TimerInfo, TimerManager
+from .tts import MAX_ALERT_PCM_BYTES, announcement_pcm
 from .voice_id import ParallelVoiceVerifier, create_verifier
-from .wake_word import TIMER_CHIME_MAX_SECONDS, make_timer_chime
+from .wake_word import TIMER_CHIME_MAX_SECONDS
 
 log = logging.getLogger(__name__)
 _CLEAR_OUTPUT = encode_control("clear_output")
 _OUTPUT_END = encode_control("output_end")
+_ALERT_CONTROLS = {"announcement_start", "announcement_end", "timer_alert"}
+_ALERT_CHUNK = 16_384
 _SLEEP_END = encode_control("session_end", play_sleep_chime=True)
 _SILENT_END = encode_control("session_end", play_sleep_chime=False)
 _OUTBOUND_LIMIT = 64
@@ -112,8 +117,8 @@ class RemoteAudioBridge:
         while not self.send_queue.empty():
             message = self.send_queue.get_nowait()
             if isinstance(message, str) and _control_type(message) not in {
-                "clear_output", "session_start", "timer_alert", "output_end",
-            }:
+                "clear_output", "session_start", "output_end",
+            } | _ALERT_CONTROLS:
                 controls.append(message)
         for message in controls:
             self.send_queue.put_nowait(message)
@@ -160,6 +165,8 @@ class _Satellite:
     ota_interrupted: bool = False
     timer_alerts: bool = False
     output_end: bool = False
+    announcements: bool = False
+    announcement_seconds: float = 0.0
     timer_alert_until: float = 0.0
     playback_epoch: int = 0
 
@@ -192,6 +199,12 @@ class VoiceHubServer:
         self.google: GoogleWorkspaceClient
         self.voice_verifier: ParallelVoiceVerifier | None = None
         self.timers = TimerManager(on_expire=self._on_timer_expired, known_rooms=self._known_rooms)
+        self.reminders = ReminderManager(
+            settings.reminders_path, on_due=self._on_reminder_due, known_rooms=self._known_rooms,
+            timezone_name=settings.house_config.timezone,
+        )
+        self._announcement_epoch = 0
+        self._tts_semaphore = asyncio.Semaphore(2)
         self.esphome: EsphomeSatelliteManager | None = None
         self._satellites: dict[str, _Satellite] = {}
         self._candidates: dict[_Satellite | _EsphomeWake, float] = {}
@@ -208,15 +221,82 @@ class VoiceHubServer:
         return self.alarm_guard.is_disarmed()
 
     async def _on_timer_expired(self, timer: TimerInfo) -> None:
-        if not self.alarm_allows() or (self._active is not None and self._active.room == timer.room):
+        await self._announce_on_rooms(
+            (timer.room,), speech_text=f"Your {timer.label} timer is done." if timer.label else "",
+            legacy_timer_label=timer.label,
+        )
+
+    async def _on_reminder_due(self, reminder: ReminderInfo) -> None:
+        await self._announce_on_rooms(
+            (reminder.room,), speech_text=f"Reminder: {reminder.message}",
+            notify_fallback_speaker=reminder.speaker, notify_message=reminder.message,
+        )
+
+    async def _announce_on_rooms(
+        self, rooms: Collection[str], *, speech_text: str, notify_fallback_speaker: str = "",
+        notify_title: str = "Reminder", notify_message: str = "", legacy_timer_label: str | None = None,
+    ) -> None:
+        async def notify() -> None:
+            if notify_message:
+                await self.ha.notify_reminder(notify_fallback_speaker, title=notify_title, message=notify_message)
+
+        def targets() -> tuple[list[_Satellite], set[str]]:
+            esp = set(self.esphome.connected_rooms) if self.esphome is not None else set()
+            selected = (set(self._satellites) | esp) if "all" in rooms else set(rooms)
+            if self._active is not None:
+                selected.discard(self._active.room)
+            selected.difference_update(candidate.room for candidate in self._candidates)
+            ws = [peer for room in selected if (peer := self._satellites.get(room)) is not None
+                  and (peer.announcements or (legacy_timer_label is not None and peer.timer_alerts))
+                  and (peer.ota_task is None or peer.ota_task.done()) and not peer.announcement_seconds
+                  and peer.timer_alert_until <= time.monotonic() and self._verify_link(peer)]
+            return ws, selected & esp
+
+        if not self.alarm_allows():
+            await notify()
             return
-        satellite = self._satellites.get(timer.room)
-        if satellite is not None and satellite.timer_alerts and satellite.ota_task is None and self._verify_link(satellite):
-            satellite.control("timer_alert", label=timer.label)
-        elif self.esphome is not None:
-            pcm = make_timer_chime(self.settings.timer_chime_path)
-            if pcm and self.alarm_allows():
-                await self.esphome.play_timer_chime(timer.room, pcm)
+        ws, esp = targets()
+        if not ws and not esp:
+            await notify()
+            return
+        epoch = self._announcement_epoch
+        if esp or any(p.announcements for p in ws):
+            async with self._tts_semaphore:
+                pcm = await announcement_pcm(speech_text, settings=self.settings)
+        else:
+            pcm = b""
+        if not self.alarm_allows() or epoch != self._announcement_epoch:
+            await notify()
+            return
+        ws, esp = targets()
+        delivered = False
+        for peer in ws:
+            if peer.announcements and pcm:
+                delivered = self._queue_announcement(peer, pcm) or delivered
+            elif legacy_timer_label is not None and peer.timer_alerts:
+                if peer.control("timer_alert", label=legacy_timer_label):
+                    peer.timer_alert_until = time.monotonic() + TIMER_CHIME_MAX_SECONDS
+                    delivered = True
+        if pcm and esp and self.esphome is not None:
+            results = await asyncio.gather(*(self.esphome.play_announcement(room, pcm) for room in esp),
+                                           return_exceptions=True)
+            delivered = delivered or any(result is True for result in results)
+        if not delivered:
+            await notify()
+
+    @staticmethod
+    def _queue_announcement(peer: _Satellite, pcm: bytes) -> bool:
+        if not pcm or len(pcm) % 2 or len(pcm) > MAX_ALERT_PCM_BYTES:
+            return False
+        chunks = (len(pcm) + _ALERT_CHUNK - 1) // _ALERT_CHUNK
+        if peer.outbound.qsize() + chunks + 2 > (peer.outbound.maxsize or _OUTBOUND_LIMIT) - 2:
+            return False
+        peer.outbound.put_nowait(encode_control("announcement_start", size=len(pcm)))
+        for offset in range(0, len(pcm), _ALERT_CHUNK):
+            peer.outbound.put_nowait(pack_audio(AUDIO_ANNOUNCEMENT, pcm[offset:offset + _ALERT_CHUNK]))
+        peer.outbound.put_nowait(encode_control("announcement_end"))
+        peer.announcement_seconds = len(pcm) / (PLAY_RATE * 2)
+        return True
 
     async def run(self) -> None:
         signing_key = self.settings.ota_dir / "ota_signing.key"
@@ -258,6 +338,8 @@ class VoiceHubServer:
                 open_timeout=5, ssl_handshake_timeout=5, backlog=self.max_connections,
             ))
             log.info("TLS voice hub listening on port %d.", self.settings.hub_port)
+            stack.push_async_callback(self.reminders.aclose)
+            await self.reminders.start()
             try:
                 await server.serve_forever()
             finally:
@@ -387,16 +469,21 @@ class VoiceHubServer:
             epoch = satellite.playback_epoch
             async with satellite.send_lock:
                 kind = _control_type(frame) if isinstance(frame, str) else None
-                plays = kind in {"session_start", "timer_alert", "output_end"} or isinstance(frame, bytes)
+                plays = kind in {"session_start", "output_end"} | _ALERT_CONTROLS or isinstance(frame, bytes)
                 if (plays or frame == _SLEEP_END) and not self._verify_link(satellite):
                     return
                 if epoch != satellite.playback_epoch or not self.alarm_allows():
+                    if kind == "announcement_end":
+                        satellite.announcement_seconds = 0.0
                     if plays:
                         continue
                     if frame == _SLEEP_END:
                         frame = _SILENT_END
                 if kind == "timer_alert":
                     satellite.timer_alert_until = time.monotonic() + TIMER_CHIME_MAX_SECONDS
+                elif kind == "announcement_end":
+                    satellite.timer_alert_until = time.monotonic() + satellite.announcement_seconds
+                    satellite.announcement_seconds = 0.0
                 await self._send_frame(satellite, frame)
 
     @staticmethod
@@ -503,6 +590,7 @@ class VoiceHubServer:
         satellite.version, satellite.protocol = version, protocol
         satellite.timer_alerts = message.get("timer_alerts") is True
         satellite.output_end = message.get("output_end") is True
+        satellite.announcements = message.get("announcements") is True
         satellite.control("config", wake_threshold=self.settings.wake_word_threshold,
                           wake_chime_enabled=self.settings.wake_chime_enabled)
         satellite.ota_offer_task = asyncio.create_task(self._offer_ota(satellite))
@@ -529,7 +617,7 @@ class VoiceHubServer:
     def _request_ota(self, satellite: _Satellite, version: object) -> None:
         if satellite.ota_task is not None and not satellite.ota_task.done():
             return
-        if not self._ota_idle():
+        if not self._ota_idle() or satellite.announcement_seconds or satellite.timer_alert_until > time.monotonic():
             satellite.control("ota_denied", reason="alarm_locked" if not self.alarm_allows() else "busy")
             return
         if not isinstance(version, str) or satellite.version is None:
@@ -588,6 +676,8 @@ class VoiceHubServer:
         except (OtaError, OSError):
             satellite.control("ota_abort" if started else "ota_denied", reason="release_unavailable")
         finally:
+            if satellite.ota_task is asyncio.current_task():
+                satellite.ota_task = None
             if started:
                 self._emit("hub_ota_completed" if completed else "hub_ota_aborted", room=satellite.room)
 
@@ -631,6 +721,7 @@ class VoiceHubServer:
                 self._deny_wake(candidate, "lost_arbitration")
         bridge: RemoteAudioBridge | EsphomeAudioBridge
         if isinstance(winner, _Satellite):
+            winner.announcement_seconds = 0.0
             bridge = RemoteAudioBridge(
                 winner.outbound, vad_rms=self.settings.voice_id_vad_rms, output_end=winner.output_end,
             )
@@ -671,7 +762,7 @@ class VoiceHubServer:
             live = LiveClient(
                 self.settings.model_copy(update={"default_room": satellite.room}), self.ha, google=self.google,
                 alarm_guard=self.alarm_guard, voice_verifier=self.voice_verifier, telemetry=self.telemetry,
-                manage_alarm_callback=False, timers=self.timers,
+                manage_alarm_callback=False, timers=self.timers, reminders=self.reminders,
             )
             ignore_before = time.monotonic() + (
                 0.15 if isinstance(satellite, _Satellite) and self.settings.wake_chime_enabled else 0.0
@@ -703,17 +794,19 @@ class VoiceHubServer:
         satellite.control("session_end", play_sleep_chime=normal_end and self.settings.wake_chime_enabled)
 
     async def _on_alarm_armed(self, _state: str) -> None:
+        self._announcement_epoch += 1
         for satellite in self._satellites.values():
             if satellite.ota_task is not None:
                 satellite.ota_interrupted = True
             satellite.playback_epoch += 1
             satellite.timer_alert_until = 0.0
+            satellite.announcement_seconds = 0.0
             queued: list[str] = []
             while not satellite.outbound.empty():
                 frame = satellite.outbound.get_nowait()
                 if isinstance(frame, str) and _control_type(frame) not in {
-                    "clear_output", "session_start", "timer_alert", "output_end",
-                }:
+                    "clear_output", "session_start", "output_end",
+                } | _ALERT_CONTROLS:
                     queued.append(_SILENT_END if frame == _SLEEP_END else frame)
             # Prioritise the kill switch over queued control messages. If
             # controls alone saturate the link, close it rather than lose one.

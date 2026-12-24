@@ -3,14 +3,53 @@
 import re
 from pathlib import Path
 from typing import Self
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 KNOWN_ROOMS = frozenset({"office", "living_room", "kitchen", "bedroom", "downstairs", "stairs"})
+NOTIFY_SERVICE = re.compile(r"notify\.[a-z0-9_]+")
 
 
 class HouseConfig(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
+    timezone: str = "Europe/London"
+    reminder_notify_service: str = ""
+    speaker_notify_services: dict[str, str] = Field(default_factory=dict)
+
+    @field_validator("timezone")
+    @classmethod
+    def validate_timezone(cls, value: str) -> str:
+        try:
+            ZoneInfo(value)
+        except (ZoneInfoNotFoundError, ValueError):
+            raise ValueError("Use a valid IANA timezone.") from None
+        return value
+
+    @field_validator("reminder_notify_service")
+    @classmethod
+    def validate_default_notify(cls, value: str) -> str:
+        if value and not NOTIFY_SERVICE.fullmatch(value):
+            raise ValueError("Expected a notify.<service> name.")
+        return value
+
+    @field_validator("speaker_notify_services")
+    @classmethod
+    def validate_speaker_notify(cls, value: dict[str, str]) -> dict[str, str]:
+        services: dict[str, str] = {}
+        for speaker, service in value.items():
+            key = speaker.strip().casefold()
+            if not key or key in services or not NOTIFY_SERVICE.fullmatch(service):
+                raise ValueError("Expected unique speaker names mapped to notify.<service> names.")
+            services[key] = service
+        return services
+
+    @property
+    def allowed_notify_services(self) -> frozenset[str]:
+        return frozenset(filter(None, (*self.speaker_notify_services.values(), self.reminder_notify_service)))
+
+    def notify_service_for_speaker(self, speaker: str | None) -> str:
+        return self.speaker_notify_services.get((speaker or "").strip().casefold(), self.reminder_notify_service)
 
     write_entities: tuple[str, ...] = (
         "light.office", "fan.office", "light.bedroom", "fan.bedroom",

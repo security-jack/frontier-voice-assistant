@@ -58,6 +58,7 @@ class Settings(BaseSettings):
     ha_dry_run: bool = True
     ha_alarm_entity: str = Field(default="alarm_control_panel.home_alarm", pattern=r"^[a-z0-9_]+\.[a-z0-9_]+$")
     house_config_path: Path = Path("data/house_config.json")
+    reminders_path: Path = Path("data/reminders.json")
     timer_chime_path: Path | None = None
     alarm_guard_enabled: bool = True
     alarm_stale_seconds: float = Field(default=30.0, gt=0, allow_inf_nan=False)
@@ -164,6 +165,13 @@ class Settings(BaseSettings):
             raise ValueError("Debug log path cannot collide with the satellite registry or TLS files.")
         if debug_targets & {(self.ota_private_key_dir / "ota_signing.key").resolve(), self.ota_public_key_path.resolve()}:
             raise ValueError("Debug log path cannot collide with OTA signing files.")
+        reminder_conflicts = (
+            *tls_paths, self.house_config_path, self.esphome_satellites_path, self.voiceprints_path,
+            self.usage_ledger_path, self.voice_id_model_path,
+            self.ota_private_key_dir / "ota_signing.key", self.ota_public_key_path,
+        )
+        if self.reminders_path.resolve() in debug_targets | protected | {p.resolve() for p in reminder_conflicts}:
+            raise ValueError("Reminder store cannot collide with other application files.")
         rooms = KNOWN_ROOMS if self.default_room.strip().lower() in KNOWN_ROOMS else self.house_config.rooms
         self.default_room = normalize_room(self.default_room, known_rooms=rooms)
         return self

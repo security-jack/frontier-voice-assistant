@@ -11,6 +11,7 @@ import soxr
 
 MIC_RATE = 16_000
 PLAY_RATE = 24_000
+MAX_CLIP_SECONDS = 16
 
 
 class AudioBackendError(RuntimeError):
@@ -248,15 +249,27 @@ class AudioEngine:
             if self._speaker_resampler is not None:
                 self._queue_playback(self._speaker_resampler.finish())
 
-    def _queue_playback(self, data: bytes) -> None:
+    def enqueue_announcement(self, pcm: bytes) -> None:
+        """Queue one bounded clip without truncating it at the live-audio backlog limit."""
+        if len(pcm) > MAX_CLIP_SECONDS * PLAY_RATE * 2:
+            raise ValueError("Announcement clip exceeds the playback limit.")
+        rate = round(self._speaker.samplerate)
+        data = resample_pcm16(pcm, PLAY_RATE, rate)
+        with self._playback_lock:
+            limit = max(len(data) * self._speaker.channels, MAX_CLIP_SECONDS * rate * self._speaker.channels * 2)
+            self._queue_playback(data, limit=limit)
+
+    def _queue_playback(self, data: bytes, *, limit: int | None = None) -> None:
         if not data:
             return
+        if limit is None:
+            limit = self.max_playback_bytes
         if self._speaker.channels > 1:
             data = np.repeat(np.frombuffer(data, dtype="<i2"), self._speaker.channels).astype("<i2", copy=False).tobytes()
-        data = data[-self.max_playback_bytes:]
+        data = data[-limit:]
         self._playback.append(data)
         self._playback_bytes += len(data)
-        while self._playback_bytes > self.max_playback_bytes:
+        while self._playback_bytes > limit:
             self._playback_bytes -= len(self._playback.popleft())
 
     def clear_output(self) -> None:
