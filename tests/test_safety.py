@@ -1,7 +1,7 @@
 import pytest
 
 from ha_voice.house_config import DEFAULT_HOUSE
-from ha_voice.safety import check_completion_speaker, check_read_allowed, check_write_allowed
+from ha_voice.safety import check_read_allowed, check_write_allowed
 
 FIREPLACE_ON, FIREPLACE_OFF, FIREPLACE_LEVEL = DEFAULT_HOUSE.fireplace_entities
 
@@ -103,12 +103,3 @@ def test_permitted_reads(entity):
 def test_unlisted_entities_are_denied(entity):
     assert not check_read_allowed(entity).allowed
     assert not check_write_allowed(entity, "turn_on").allowed
-
-
-@pytest.mark.parametrize(("entity", "allowed"), [
-    ("media_player.kitchen", True), ("media_player.living_room", True), ("media_player.upstairs", True),
-    ("media_player.living_room_tv", False), ("media_player.unlisted", False),
-    ("tts.home_assistant_cloud", False), ("lock.front", False), ("living_room", False),
-])
-def test_completion_speaker_allowlist(entity, allowed):
-    assert check_completion_speaker(entity).allowed is allowed

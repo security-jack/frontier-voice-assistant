@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from typing import Any, Protocol
 
 import numpy as np
+import soxr
 
 MIC_RATE = 16_000
 PLAY_RATE = 24_000
@@ -95,12 +96,39 @@ def resolve_devices(
 
 
 def resample_pcm16(pcm: bytes, src_rate: int, dst_rate: int) -> bytes:
+    if len(pcm) % 2:
+        raise ValueError("PCM16 must contain whole samples.")
     if src_rate == dst_rate or not pcm:
         return pcm
-    samples = np.frombuffer(pcm, dtype="<i2")
-    count = round(len(samples) * dst_rate / src_rate)
-    positions = np.arange(count) * src_rate / dst_rate
-    return np.rint(np.interp(positions, np.arange(len(samples)), samples)).astype("<i2").tobytes()
+    samples = np.frombuffer(pcm, dtype="<i2").astype(np.int16, copy=False)
+    return soxr.resample(samples, src_rate, dst_rate, quality="HQ").astype("<i2", copy=False).tobytes()
+
+
+class StreamingResampler:
+    def __init__(self, src_rate: int, dst_rate: int):
+        self._stream = None if src_rate == dst_rate else soxr.ResampleStream(
+            src_rate, dst_rate, num_channels=1, dtype="int16", quality="HQ",
+        )
+
+    def process(self, pcm16: bytes) -> bytes:
+        if len(pcm16) % 2:
+            raise ValueError("PCM16 must contain whole samples.")
+        if self._stream is None or not pcm16:
+            return pcm16
+        samples = np.frombuffer(pcm16, dtype="<i2").astype(np.int16, copy=False)
+        return self._stream.resample_chunk(samples).astype("<i2", copy=False).tobytes()
+
+    def finish(self) -> bytes:
+        if self._stream is None:
+            return b""
+        try:
+            return self._stream.resample_chunk(np.empty(0, dtype=np.int16), last=True).astype("<i2", copy=False).tobytes()
+        finally:
+            self.reset()
+
+    def reset(self) -> None:
+        if self._stream is not None:
+            self._stream.clear()
 
 
 def _open_stream(
@@ -138,6 +166,8 @@ class AudioEngine:
         self._last_speech = time.monotonic()
         self._playback_until = 0.0
         self._active = False
+        self._mic_resampler: StreamingResampler | None = None
+        self._speaker_resampler: StreamingResampler | None = None
 
     async def __aenter__(self) -> "AudioEngine":
         self._loop = asyncio.get_running_loop()
@@ -146,6 +176,8 @@ class AudioEngine:
         try:
             self._speaker = _open_stream(speaker, PLAY_RATE, input_stream=False, callback=self._play)
             try:
+                self._mic_resampler = StreamingResampler(round(self._mic.samplerate), MIC_RATE)
+                self._speaker_resampler = StreamingResampler(PLAY_RATE, round(self._speaker.samplerate))
                 self._last_speech = time.monotonic()
                 self._active = True
                 self._speaker.start()
@@ -172,11 +204,13 @@ class AudioEngine:
         self._loop.call_soon_threadsafe(self._ingest, bytes(indata), captured_ts)
 
     def _ingest(self, data: bytes, captured_ts: float) -> None:
-        if not self._active:
+        if not self._active or self._mic_resampler is None:
             return
         if self._mic.channels > 1:
             data = np.frombuffer(data, dtype="<i2").reshape(-1, self._mic.channels).mean(axis=1).astype("<i2").tobytes()
-        data = resample_pcm16(data, round(self._mic.samplerate), MIC_RATE)
+        data = self._mic_resampler.process(data)
+        if not data:
+            return
         if is_voiced(data, self._vad_rms):
             self._last_speech = captured_ts
         if self.mic_queue.full():
@@ -203,22 +237,35 @@ class AudioEngine:
                 )
 
     def enqueue_output(self, pcm24k_bytes: bytes) -> None:
-        data = resample_pcm16(pcm24k_bytes, PLAY_RATE, round(self._speaker.samplerate))
+        with self._playback_lock:
+            data = (self._speaker_resampler.process(pcm24k_bytes) if self._speaker_resampler is not None
+                    else resample_pcm16(pcm24k_bytes, PLAY_RATE, round(self._speaker.samplerate)))
+            self._queue_playback(data)
+
+    def finish_response(self) -> None:
+        """Drain the resampler's tail only at a normal end of a playback stream."""
+        with self._playback_lock:
+            if self._speaker_resampler is not None:
+                self._queue_playback(self._speaker_resampler.finish())
+
+    def _queue_playback(self, data: bytes) -> None:
+        if not data:
+            return
         if self._speaker.channels > 1:
-            data = np.repeat(np.frombuffer(data, dtype="<i2"), self._speaker.channels).tobytes()
-        if data:
-            data = data[-self.max_playback_bytes:]
-            with self._playback_lock:
-                self._playback.append(data)
-                self._playback_bytes += len(data)
-                while self._playback_bytes > self.max_playback_bytes:
-                    self._playback_bytes -= len(self._playback.popleft())
+            data = np.repeat(np.frombuffer(data, dtype="<i2"), self._speaker.channels).astype("<i2", copy=False).tobytes()
+        data = data[-self.max_playback_bytes:]
+        self._playback.append(data)
+        self._playback_bytes += len(data)
+        while self._playback_bytes > self.max_playback_bytes:
+            self._playback_bytes -= len(self._playback.popleft())
 
     def clear_output(self) -> None:
         with self._playback_lock:
             self._playback.clear()
             self._playback_bytes = 0
             self._playback_until = 0.0
+            if self._speaker_resampler is not None:
+                self._speaker_resampler.reset()
 
     def last_speech_time(self) -> float:
         return self._last_speech
@@ -250,6 +297,7 @@ async def run_loopback_test(
         print(f"Peak: {dbfs(float(np.max(np.abs(samples)))):.1f} dBFS; "
               f"RMS: {dbfs(float(np.sqrt(np.mean(samples**2)))):.1f} dBFS. Playing back.")
         audio.enqueue_output(resample_pcm16(recording, MIC_RATE, PLAY_RATE))
+        audio.finish_response()
         async with asyncio.timeout(seconds + 2):
             while audio.output_pending():
                 await asyncio.sleep(0.02)

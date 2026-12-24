@@ -17,9 +17,6 @@ ACTIONS_BY_DOMAIN = MappingProxyType({
     "media_player": _POWER | {"media_pause", "media_play", "volume_set", "select_source"},
     "todo": frozenset({"add_todo_item"}),
 })
-# Completion-only capabilities, never exposed through the model's write tool.
-COMPLETION_TTS_PATH = "/api/services/tts/speak"
-COMPLETION_TTS_ENTITY = "tts.home_assistant_cloud"
 _ENTITY = re.compile(r"[a-z0-9_]+\.[a-z0-9_]+")
 _DENIED_DOMAINS = frozenset({"siren", "lock", "alarm_control_panel", "automation", "script", "scene", "climate"})
 _DENIED_MARKERS = ("safety", "cutoff", "fault", "motion_detection", "emergency_off", "rf_tx")
@@ -70,10 +67,3 @@ def check_read_allowed(entity_id: str, *, house: HouseConfig = DEFAULT_HOUSE) ->
         prefix and entity_id.startswith(prefix) and len(entity_id) > len(prefix) for prefix in house.read_prefixes
     )
     return SafetyDecision(allowed, "Allowed." if allowed else "Entity is not on the read allowlist.")
-
-
-def check_completion_speaker(entity_id: str, *, house: HouseConfig = DEFAULT_HOUSE) -> SafetyDecision:
-    """Separate trusted callback policy; not a model-accessible service action."""
-    if entity_id in house.room_speakers.values() and check_write_allowed(entity_id, "media_play", house=house).allowed:
-        return SafetyDecision(True, "Allowed completion speaker.")
-    return SafetyDecision(False, "Speaker is not on the completion allowlist.")

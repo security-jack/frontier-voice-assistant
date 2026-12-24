@@ -1,3 +1,5 @@
+import os
+import stat
 from functools import cached_property
 from pathlib import Path
 from typing import Self
@@ -6,7 +8,7 @@ from pydantic import AliasChoices, Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from .house_config import HouseConfig, load_house_config
-from .policy import normalize_room
+from .policy import KNOWN_ROOMS, normalize_room
 from .wake_word import WAKE_MODELS
 
 VOICE_ID_MODEL_URL = (
@@ -17,21 +19,44 @@ VOICE_ID_MODEL_SHA256 = "ce2c5db3fb2c438f1d58de35577c951bc27ea0d41ef74968de4a480
 VOICE_ID_WINDOW_S = 3.5
 
 
+def _read_satellite_credential(directory: Path) -> bytes:
+    if os.name == "posix":
+        # These flags are POSIX-only; missing flags must not weaken the open.
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW") | getattr(os, "O_NONBLOCK") | getattr(os, "O_CLOEXEC")
+        directory_fd = os.open(directory, flags | getattr(os, "O_DIRECTORY"))
+        try:
+            fd = os.open("satellite_token", flags, dir_fd=directory_fd)
+            try:
+                st = os.fstat(fd)
+                geteuid = getattr(os, "geteuid")
+                if not stat.S_ISREG(st.st_mode) or (st.st_mode & 0o027) or st.st_uid not in (0, geteuid()):
+                    return b""
+                return os.read(fd, 131)
+            finally:
+                os.close(fd)
+        finally:
+            os.close(directory_fd)
+    path = directory / "satellite_token"
+    if directory.is_symlink() or path.is_symlink() or not path.is_file():
+        return b""
+    with path.open("rb") as credential:
+        return credential.read(131)
+
+
 class Settings(BaseSettings):
     # Runtime callers may opt in with Settings(_env_file=".env").
     model_config = SettingsConfigDict(env_file_encoding="utf-8", extra="ignore", hide_input_in_errors=True)
 
-    gemini_api_key: str = Field(default="", repr=False)
+    gemini_api_key: str = Field(default="", repr=False, exclude=True)
     gemini_model: str = Field(
         default="gemini-live-1", validation_alias=AliasChoices("gemini_model", "gemini_live_model")
     )
     gemini_thinking_level: str = "MINIMAL"
     gemini_voice: str = "Aoede"
     ha_url: str = "http://homeassistant.local:8123"
-    ha_token: str = Field(default="", repr=False)
+    ha_token: str = Field(default="", repr=False, exclude=True)
     ha_dry_run: bool = True
     ha_alarm_entity: str = Field(default="alarm_control_panel.home_alarm", pattern=r"^[a-z0-9_]+\.[a-z0-9_]+$")
-    ha_completion_notify_service: str = Field(default="mobile_app_owner_phone", pattern=r"^[a-z0-9_]+$")
     house_config_path: Path = Path("data/house_config.json")
     timer_chime_path: Path | None = None
     alarm_guard_enabled: bool = True
@@ -65,8 +90,6 @@ class Settings(BaseSettings):
     google_client_secret_path: Path = Path("data/google_client_secret.json")
     google_tokens_path: Path = Path("data/google_tokens.json")
     google_default_account: str | None = None
-    quiet_hours_start: int = Field(default=22, ge=0, le=23)
-    quiet_hours_end: int = Field(default=7, ge=0, le=23)
     default_room: str = "living_room"
     data_dir: Path = Path("data")
     debug_telemetry: bool = False
@@ -83,7 +106,7 @@ class Settings(BaseSettings):
     esphome_satellites_path: Path = Path("data/esphome_satellites.json")
     hub_arbitration_ms: int = Field(default=120, ge=0, le=500)
     satellite_hub_url: str = "wss://voice-hub.local:8765"
-    satellite_token: str = Field(default="", repr=False)
+    satellite_token: str = Field(default="", repr=False, exclude=True)
     satellite_ca_cert_path: Path = Path("data/tls/hub_ca.crt")
     ota_dir: Path = Path("data/ota")
     ota_private_key_dir: Path = Path("data/ota_keys")
@@ -97,6 +120,19 @@ class Settings(BaseSettings):
     @cached_property
     def house_config(self) -> HouseConfig:
         return load_house_config(self.house_config_path)
+
+    def resolve_satellite_token(self) -> str:
+        """Use a systemd credential only if no explicit token was supplied."""
+        if self.satellite_token or "satellite_token" in self.model_fields_set:
+            return self.satellite_token
+        directory = Path(os.environ.get("CREDENTIALS_DIRECTORY", ""))
+        if not directory.is_absolute():
+            return ""
+        try:
+            value = _read_satellite_credential(directory)
+            return value.decode("ascii").rstrip("\r\n") if len(value) <= 130 else ""
+        except (AttributeError, OSError, UnicodeError):
+            return ""
 
     @property
     def alarm_guard_required(self) -> bool:
@@ -128,12 +164,9 @@ class Settings(BaseSettings):
             raise ValueError("Debug log path cannot collide with the satellite registry or TLS files.")
         if debug_targets & {(self.ota_private_key_dir / "ota_signing.key").resolve(), self.ota_public_key_path.resolve()}:
             raise ValueError("Debug log path cannot collide with OTA signing files.")
+        rooms = KNOWN_ROOMS if self.default_room.strip().lower() in KNOWN_ROOMS else self.house_config.rooms
+        self.default_room = normalize_room(self.default_room, known_rooms=rooms)
         return self
-
-    @field_validator("default_room")
-    @classmethod
-    def validate_default_room(cls, value: str) -> str:
-        return normalize_room(value)
 
     @field_validator("speaker_roles")
     @classmethod

@@ -53,10 +53,5 @@
     "downstairs": "light.downstairs",
     "stairs": "light.upstairs"
   },
-  "device_cheatsheet": "Writable devices: light.office, fan.office, light.bedroom, fan.bedroom, light.upstairs, light.downstairs, switch.kitchen_main, switch.kitchen_under_cupboard, switch.utility_lights, switch.garage_lights, media_player.living_room, media_player.kitchen, media_player.upstairs, media_player.living_room_tv, media_player.bedroom_tv, todo.shopping_list, button.fireplace_turn_on, button.fireplace_turn_off, select.fireplace_heat_level",
-  "room_speakers": {
-    "living_room": "media_player.living_room",
-    "kitchen": "media_player.kitchen",
-    "upstairs": "media_player.upstairs"
-  }
+  "device_cheatsheet": "Writable devices: light.office, fan.office, light.bedroom, fan.bedroom, light.upstairs, light.downstairs, switch.kitchen_main, switch.kitchen_under_cupboard, switch.utility_lights, switch.garage_lights, media_player.living_room, media_player.kitchen, media_player.upstairs, media_player.living_room_tv, media_player.bedroom_tv, todo.shopping_list, button.fireplace_turn_on, button.fireplace_turn_off, select.fireplace_heat_level"
 }

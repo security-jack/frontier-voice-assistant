@@ -576,6 +576,7 @@ async def _make_hub(
 
 @asynccontextmanager
 async def _serve_hub(hub, ca_cert, cert, key):
+    await hub.registry.refresh_async()
     server = await serve(
         hub._handle, "127.0.0.1", 0,
         ssl=make_server_ssl_context(cert, key),
@@ -588,11 +589,13 @@ async def _serve_hub(hub, ca_cert, cert, key):
         logger=WIRE_LOGGER,
     )
     port = server.sockets[0].getsockname()[1]
+    refresh = asyncio.create_task(hub._refresh_registry())
     try:
         yield port, make_client_ssl_context(ca_cert)
     finally:
         server.close()
         await server.wait_closed()
+        await hub._stop_registry_refresh(refresh)
 
 
 async def _connect_ws(port: int, ssl_context, headers=None):
@@ -779,6 +782,7 @@ async def test_hub_offers_newer_release_and_denies_ota_request_when_alarm_armed(
                 "filename": manifest.filename,
             }
             await hub.alarm_guard._update("armed_away", connected=True)
+            assert await _recv_control(socket) == {"type": "clear_output"}
             await socket.send(encode_control("ota_request", version="0.2.0"))
             assert await _recv_control(socket) == {"type": "ota_denied", "reason": "alarm_locked"}
             with pytest.raises(TimeoutError):

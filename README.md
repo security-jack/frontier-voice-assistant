@@ -50,15 +50,15 @@ GEMINI_VOICE=Aoede
 AUDIO_DEVICE_MATCH=Jabra
 MAX_SESSION_SECONDS=300
 SILENCE_TIMEOUT_SECONDS=15
-QUIET_HOURS_START=22
-QUIET_HOURS_END=7
 DEFAULT_ROOM=living_room
 DATA_DIR=data
 ```
 
 For a real installation, copy `house_config.example.json` to the gitignored
 `data/house_config.json` (create `data/` if needed) and replace the example
-entity IDs, aliases, room hints and completion speakers. Restart the app after
+entity IDs, aliases and room hints. Add custom room names as keys under
+`room_device_hints` on the hub or local app. Remove the obsolete `room_speakers`
+key from older configs. Restart the app after
 editing it. A missing file uses generic defaults; an invalid file stops HA
 client setup. Set `HOUSE_CONFIG_PATH` locally to use a different file. JSON
 fields replace their defaults; omit `read_entities` to get the generic read
@@ -67,8 +67,7 @@ Omit `device_cheatsheet` to generate it from `write_entities`. Permanent safety
 blocks and the fireplace alarm and voice interlocks still apply. The inventory
 and room hints inform the Gemini prompt, so do not put credentials in this file.
 Set `HA_ALARM_ENTITY` separately to select the alarm interlock entity,
-`SPEAKER_ROLES` (a JSON name-to-role map) for enrolled speaker roles, and
-`HA_COMPLETION_NOTIFY_SERVICE` for the completion phone notification action.
+`SPEAKER_ROLES` (a JSON name-to-role map) for enrolled speaker roles.
 
 ```powershell
 uv run ha-voice --list-models
@@ -205,8 +204,12 @@ Keep the hub and CA private keys on the hub. The CA private key lives in
 before starting the hub container. Copy **only** `data/tls/hub_ca.crt`
 to each satellite over a trusted channel. Put the room token into the
 satellite's `SATELLITE_TOKEN` environment variable using your approved secret
-injection method. The hub stores only token digests. Running provisioning again
-rotates that room's token and revokes connections authenticated with the old one.
+injection method, or [use a systemd credential](deploy/pi-zero/README.md).
+The hub stores only token digests. Provisioning refuses to print a token when
+stdout is not a terminal unless you explicitly pass `--allow-non-tty-token`.
+Running provisioning again rotates that room's token. The hub checks for
+changes every second and expires its cached registry after five seconds
+without a successful refresh.
 
 ```powershell
 uv run ha-voice --hub

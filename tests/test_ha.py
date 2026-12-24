@@ -49,7 +49,6 @@ async def test_invalid_entities_and_target_overrides_never_reach_http(dry_run):
         if dry_run:
             assert (await ha.get_home_summary())["dry_run"] is True
             assert await ha.get_camera_snapshot("camera.garden") is None
-            await ha.send_completion_callback("living_room", "Done", "Details")
 
 
 async def test_exact_rest_calls_and_private_attributes_are_not_returned():
@@ -73,26 +72,3 @@ async def test_exact_rest_calls_and_private_attributes_are_not_returned():
         ("GET", "/api/camera_proxy/camera.front_door"),
     ]
     assert json.loads(requests[0].content) == {"entity_id": "todo.shopping_list", "item": "tea"}
-
-
-@pytest.mark.parametrize(("hour", "voice", "room", "expect_tts"), [
-    (23, True, "living_room", False), (6, True, "living_room", False),
-    (7, True, "living_room", True), (10, False, "living_room", False),
-    (10, True, "lock.front", False),
-])
-async def test_completion_honours_quiet_hours(monkeypatch, hour, voice, room, expect_tts):
-    from datetime import datetime
-
-    monkeypatch.setattr("ha_voice.ha_client.datetime", type("Clock", (), {
-        "now": staticmethod(lambda: datetime(2026, 1, 1, hour)),
-    }))
-    requests = []
-
-    def route(request):
-        requests.append(request.url.path)
-        return httpx.Response(200)
-
-    async with HomeAssistantClient(Settings(ha_dry_run=False), transport=httpx.MockTransport(route)) as ha:
-        await ha.send_completion_callback(room, "Done", "Details", voice)
-    assert "/api/services/notify/mobile_app_owner_phone" in requests
-    assert ("/api/services/tts/speak" in requests) is expect_tts

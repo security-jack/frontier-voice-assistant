@@ -6,9 +6,37 @@ only replace the app code, not its dependencies. Install the unit in
 `/etc/systemd/system/` and keep the launcher at the path used by the unit. The
 `havoice` user needs membership of `audio` and access to the Jabra.
 
-Provision the room token and TLS CA as for any LAN satellite. Securely configure
-`SATELLITE_TOKEN`, `SATELLITE_HUB_URL`, `SATELLITE_CA_CERT_PATH`, and
-`OTA_PUBLIC_KEY_PATH` in `/etc/ha-voice/satellite.env`. Pin the OTA public key
+`soxr` is a new native dependency. On each existing Pi Zero satellite, update
+the baseline virtual environment with `uv sync` against the updated checkout
+before accepting OTA wheels from this release. Point `UV_PROJECT_ENVIRONMENT`
+at `/opt/ha-voice/venv` if the baseline is installed there.
+
+Provision the room token from a trusted terminal and copy the hub's TLS CA as
+for any LAN satellite. Configure `SATELLITE_HUB_URL`, `SATELLITE_CA_CERT_PATH`,
+and `OTA_PUBLIC_KEY_PATH` in `/etc/ha-voice/satellite.env`. Remove any old
+`SATELLITE_TOKEN` entry. On the satellite, encrypt the provisioned token for
+systemd using a hidden prompt (do not put the token in a shell argument):
+
+```sh
+sudo -v
+sudo install -d -m 0700 /etc/credstore.encrypted
+systemd-ask-password 'Satellite token:' | sudo systemd-creds encrypt \
+  --name=satellite_token - /etc/credstore.encrypted/ha-voice-satellite.cred
+```
+
+The service uses `LoadCredentialEncrypted=` to make the token available only
+to the service at runtime, unsets `SATELLITE_TOKEN`, and disables core dumps.
+If encrypted credentials are unavailable on the target systemd, use a root-only
+token file outside the repository and add this unit drop-in:
+
+```ini
+[Service]
+LoadCredentialEncrypted=
+LoadCredential=satellite_token:/root/ha-voice-satellite.token
+```
+
+Reload systemd and restart the service after installing the unit or
+rotating its credential. Pin the OTA public key
 out of band, separately from the TLS CA; never copy the OTA signing key to the
 hub or satellite.
 

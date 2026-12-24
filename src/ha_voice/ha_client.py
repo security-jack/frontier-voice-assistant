@@ -2,17 +2,14 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from datetime import datetime
+import math
 from typing import TYPE_CHECKING, Any
 
 import httpx
 
 from .config import Settings
 from .house_config import DEFAULT_HOUSE, HouseConfig
-from .safety import (
-    COMPLETION_TTS_ENTITY, COMPLETION_TTS_PATH, SafetyDecision, check_completion_speaker,
-    check_read_allowed, check_write_allowed,
-)
+from .safety import SafetyDecision, check_read_allowed, check_write_allowed
 
 if TYPE_CHECKING:
     from .alarm_guard import AlarmGuard
@@ -104,16 +101,14 @@ def _service_payload(entity_id: str, action: str, params: dict[str, Any] | None)
     return payload
 
 
-def is_quiet_hour(hour: int, start: int, end: int) -> bool:
-    return start <= hour < end if start <= end else hour >= start or hour < end
+def _safe_text(value: object, limit: int = 120) -> bool:
+    return isinstance(value, str) and 0 < len(value) <= limit and value.isprintable() and bool(value.strip())
 
 
 class HomeAssistantClient:
     def __init__(self, settings: Settings, *, transport: httpx.AsyncBaseTransport | None = None):
         self._house = settings.house_config
-        self._completion_phone_path = f"/api/services/notify/{settings.ha_completion_notify_service}"
         self._dry_run = settings.ha_dry_run
-        self._quiet_hours = settings.quiet_hours_start, settings.quiet_hours_end
         if not self._dry_run and transport is None and (
             not settings.ha_token.strip() or settings.ha_token.startswith("<")
         ):
@@ -190,15 +185,22 @@ class HomeAssistantClient:
                     if entity_id.startswith("media_player.") and isinstance(value, list):
                         safe_attributes[key] = [
                             source for source in value[:30]
-                            if isinstance(source, str) and 1 <= len(source) <= 100 and source.isprintable()
+                            if _safe_text(source, 100)
                         ]
                 elif key == "media_title":
-                    if (entity_id.startswith("media_player.") and isinstance(value, str)
-                            and len(value) <= 120 and value.isprintable()):
+                    if entity_id.startswith("media_player.") and _safe_text(value):
                         safe_attributes[key] = value
-                elif isinstance(value, (str, int, float, bool)):
+                elif _safe_text(value) or isinstance(value, int) or (isinstance(value, float) and math.isfinite(value)):
                     safe_attributes[key] = value
-        return {"entity_id": entity_id, "state": state, "attributes": safe_attributes, "dry_run": self._dry_run}
+        if not _safe_text(state):
+            state = "unknown"
+        result = {"entity_id": entity_id, "state": state, "attributes": safe_attributes, "dry_run": self._dry_run}
+        if state.strip().casefold() in {"unavailable", "unknown"}:
+            result.update(
+                availability="unconfirmed",
+                note="Entity is currently unavailable or unknown; do not claim it is off or on.",
+            )
+        return result
 
     async def get_home_summary(self) -> dict[str, Any]:
         # Prefix families are supported for individual reads, not via an ungated /api/states dump.
@@ -210,7 +212,7 @@ class HomeAssistantClient:
                 entity: (
                     {"error": "State unavailable"} if isinstance(result, BaseException)
                     else {"error": result["error"]} if "error" in result
-                    else {"state": result["state"], "attributes": result["attributes"]}
+                    else {key: result[key] for key in ("state", "attributes", "availability", "note") if key in result}
                 )
                 for entity, result in zip(entities, results, strict=True)
             },
@@ -235,34 +237,3 @@ class HomeAssistantClient:
                 if len(jpeg) > 4_000_000:
                     return None
             return bytes(jpeg) if jpeg.startswith(b"\xff\xd8") and jpeg.endswith(b"\xff\xd9") else None
-
-    async def send_completion_callback(
-        self, room: str, spoken_summary: str, detailed_markdown: str, notify_voice: bool = True
-    ) -> None:
-        speaker = self._house.room_speakers.get(room)
-        speak = (
-            notify_voice and not is_quiet_hour(datetime.now().hour, *self._quiet_hours)
-            and speaker is not None and check_completion_speaker(speaker, house=self._house).allowed
-        )
-        if self._dry_run:
-            log.info("Dry run: completion notification to phone; speaker=%s", speaker if speak else "off")
-            return
-        # Fixed app-owned endpoints and payload shape. No caller-supplied targets.
-        calls = [self._http.post(
-            self._completion_phone_path,
-            json={"title": "Voice assistant task complete", "message": (detailed_markdown.strip() or spoken_summary)[:1000]},
-        )]
-        if speak:
-            calls.append(self._http.post(
-                COMPLETION_TTS_PATH,
-                json={
-                    "entity_id": COMPLETION_TTS_ENTITY,
-                    "media_player_entity_id": speaker,
-                    "message": spoken_summary[:400],
-                },
-            ))
-        results = await asyncio.gather(*calls, return_exceptions=True)
-        for result in results:
-            if isinstance(result, BaseException):
-                raise result
-            result.raise_for_status()

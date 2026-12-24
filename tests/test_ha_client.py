@@ -1,6 +1,4 @@
 import json
-from datetime import datetime
-from types import SimpleNamespace
 
 import pytest
 import respx
@@ -18,8 +16,7 @@ HA_URL = "http://ha.test"
 
 @pytest.fixture
 def live_settings():
-    return Settings(ha_url=HA_URL, ha_token="synthetic-ha-unit-test", ha_dry_run=False,
-                    quiet_hours_start=22, quiet_hours_end=7)
+    return Settings(ha_url=HA_URL, ha_token="synthetic-ha-unit-test", ha_dry_run=False)
 
 
 async def test_dry_run_never_sends_http():
@@ -32,7 +29,6 @@ async def test_dry_run_never_sends_http():
                 "entity_id": "light.upstairs", "dry_run": True, "state": "on", "attributes": {"brightness": 128},
             }
             assert await ha.get_camera_snapshot("camera.garden") is None
-            await ha.send_completion_callback("living_room", "Done", "Details")
         assert not router.calls
 
 
@@ -160,21 +156,3 @@ async def test_malformed_state_does_not_break_home_summary(live_settings):
     assert summary["entities"]["light.upstairs"] == {"error": "Malformed Home Assistant state response."}
     assert summary["entities"]["light.office"] == {"state": "off", "attributes": {}}
     assert not any(entity.startswith("camera.") for entity in summary["entities"])
-
-
-@pytest.mark.parametrize(("hour", "expect_tts"), [(22, False), (6, False), (7, True), (21, True)])
-async def test_quiet_hours_only_suppress_sonos(live_settings, monkeypatch, hour, expect_tts):
-    monkeypatch.setattr("ha_voice.ha_client.datetime", SimpleNamespace(now=lambda: datetime(2026, 1, 1, hour)))
-    with respx.mock(base_url=HA_URL, assert_all_called=False) as router:
-        phone = router.post("/api/services/notify/mobile_app_owner_phone").respond(200)
-        tts = router.post("/api/services/tts/speak").respond(200)
-        async with HomeAssistantClient(live_settings) as ha:
-            await ha.send_completion_callback("living_room", "Done", "Details")
-        assert phone.call_count == 1
-        assert json.loads(phone.calls.last.request.content)["message"] == "Details"
-        assert tts.call_count == int(expect_tts)
-        if expect_tts:
-            assert json.loads(tts.calls.last.request.content) == {
-                "entity_id": "tts.home_assistant_cloud", "media_player_entity_id": "media_player.living_room",
-                "message": "Done",
-            }

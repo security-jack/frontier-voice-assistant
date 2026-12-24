@@ -358,7 +358,7 @@ def test_cli_rejects_unknown_room(monkeypatch, capsys):
     with pytest.raises(SystemExit) as exc:
         cli.main()
     assert exc.value.code == 2
-    assert "invalid choice" in capsys.readouterr().err
+    assert "--room requires a known room" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize(("args", "label"), [([], "default"), (["personal"], "personal")])

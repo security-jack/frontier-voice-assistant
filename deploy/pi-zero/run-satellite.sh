@@ -1,6 +1,9 @@
 #!/bin/sh
 set -eu
 unset PYTHONPATH
+if [ -n "${CREDENTIALS_DIRECTORY:-}" ]; then
+    unset SATELLITE_TOKEN
+fi
 
 root=${OTA_ROOT:-/var/lib/ha-voice/ota_slots}
 packages="$root/current/site-packages"

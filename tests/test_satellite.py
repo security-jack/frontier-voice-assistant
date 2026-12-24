@@ -403,6 +403,7 @@ async def _make_hub(tmp_path, *, arbitration_ms=120, wake_chime_enabled=True):
 
 @asynccontextmanager
 async def _serve_hub(hub, ca_cert, cert, key):
+    await hub.registry.refresh_async()
     server = await serve(
         hub._handle, "127.0.0.1", 0,
         ssl=make_server_ssl_context(cert, key),
@@ -415,11 +416,13 @@ async def _serve_hub(hub, ca_cert, cert, key):
         logger=WIRE_LOGGER,
     )
     port = server.sockets[0].getsockname()[1]
+    refresh = asyncio.create_task(hub._refresh_registry())
     try:
         yield port, make_client_ssl_context(ca_cert)
     finally:
         server.close()
         await server.wait_closed()
+        await hub._stop_registry_refresh(refresh)
 
 
 async def _connect_ws(port, ssl_context, headers=None):
@@ -889,7 +892,7 @@ def test_cli_provision_satellite_normalizes_room_and_prints_token_once(monkeypat
     calls = {}
 
     class FakeRegistry:
-        def __init__(self, path):
+        def __init__(self, path, *, known_rooms):
             calls["path"] = path
 
         def provision(self, room):
@@ -897,7 +900,7 @@ def test_cli_provision_satellite_normalizes_room_and_prints_token_once(monkeypat
             return "TOKEN_PRINTED_ONCE_CANARY"
 
     monkeypatch.setattr(cli, "SatelliteRegistry", FakeRegistry)
-    monkeypatch.setattr(sys, "argv", ["ha-voice", "--provision-satellite", "OFFICE"])
+    monkeypatch.setattr(sys, "argv", ["ha-voice", "--provision-satellite", "OFFICE", "--allow-non-tty-token"])
     assert cli.main() == 0
     assert calls["room"] == "office"
     assert calls["path"].name == "satellites.json"

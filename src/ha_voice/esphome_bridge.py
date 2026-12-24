@@ -9,7 +9,7 @@ import logging
 import re
 import time
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -19,7 +19,7 @@ from aioesphomeapi import APIClient, APIConnectionError, ReconnectLogic, VoiceAs
 from aioesphomeapi import VoiceAssistantEventType as Event
 
 from .audio import MIC_RATE, PLAY_RATE, is_voiced, resample_pcm16
-from .policy import normalize_room
+from .policy import KNOWN_ROOMS, normalize_room
 
 if TYPE_CHECKING:
     from .hub_server import VoiceHubServer
@@ -60,7 +60,7 @@ def _unique_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
     return result
 
 
-def load_esphome_satellites(path: Path) -> dict[str, EsphomeSatelliteConfig]:
+def load_esphome_satellites(path: Path, *, known_rooms: Collection[str] = KNOWN_ROOMS) -> dict[str, EsphomeSatelliteConfig]:
     try:
         raw = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_unique_object)
     except FileNotFoundError:
@@ -71,7 +71,7 @@ def load_esphome_satellites(path: Path) -> dict[str, EsphomeSatelliteConfig]:
         raise ValueError("Expected a room mapping for ESPHome satellites.")
     satellites: dict[str, EsphomeSatelliteConfig] = {}
     for room, item in raw.items():
-        if room != normalize_room(room):
+        if room != normalize_room(room, known_rooms=known_rooms):
             raise ValueError("ESPHome room keys must be canonical.")
         if (not isinstance(item, dict) or not {"host", "noise_psk"} <= item.keys()
                 or item.keys() - {"host", "port", "noise_psk"}):
@@ -143,7 +143,8 @@ class EsphomeAudioBridge:
     def enqueue_output(self, pcm24k_bytes: bytes) -> None:
         if not pcm24k_bytes or len(pcm24k_bytes) % 2 or not self._allowed():
             return
-        available = _MAX_OUTPUT_CHUNKS - len(self._outbound)
+        # Keep a slot for the response boundary; existing markers also count.
+        available = _MAX_OUTPUT_CHUNKS - len(self._outbound) - 1
         if available <= 0:
             return
         # Clip the input before resampling so a single frame cannot defeat the bound.
@@ -181,7 +182,7 @@ class EsphomeAudioBridge:
         """End the stream after the last queued chunk, not during a generation gap."""
         if self._output_task is None:
             self._end_stream()
-        elif not self._outbound or self._outbound[-1] is not None:
+        elif len(self._outbound) < _MAX_OUTPUT_CHUNKS and (not self._outbound or self._outbound[-1] is not None):
             self._outbound.append(None)
 
     def _end_stream(self) -> None:

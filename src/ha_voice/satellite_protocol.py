@@ -1,5 +1,6 @@
 """Wire framing and local trust material for the LAN satellite link."""
 
+import asyncio
 import hashlib
 import hmac
 import json
@@ -7,7 +8,8 @@ import logging
 import re
 import secrets
 import ssl
-from collections.abc import Sequence
+import time
+from collections.abc import Collection, Sequence
 from datetime import UTC, datetime, timedelta
 from ipaddress import ip_address
 from pathlib import Path
@@ -19,7 +21,7 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 
-from .policy import normalize_room
+from .policy import KNOWN_ROOMS, normalize_room
 
 AUDIO_UP = 0x01
 AUDIO_DOWN = 0x02
@@ -105,21 +107,30 @@ def _atomic_write(path: Path, data: bytes, *, suffix: str) -> None:
 
 
 class SatelliteRegistry:
-    def __init__(self, path: Path = Path("data/satellites.json")):
+    def __init__(
+        self, path: Path = Path("data/satellites.json"), *, known_rooms: Collection[str] = KNOWN_ROOMS,
+    ):
         self.path = path
-        self._cache_key: tuple[int, int, int, int] | None = None
-        self._entries: dict[str, dict[str, str]] = {}
+        self._known_rooms = frozenset(known_rooms)
+        self._cache: tuple[tuple[int, int, int, int] | None, dict[str, dict[str, str]]] = (None, {})
+        self._snapshot: dict[str, dict[str, str]] | None = None
+        self._snapshot_ts = 0.0
+        self._refresh_gen = 0
 
-    def _load(self) -> dict[str, dict[str, str]]:
+    def _load(self, *, force_read: bool = False) -> dict[str, dict[str, str]]:
         try:
-            stat = self.path.stat()
-            key = (stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size, stat.st_ino)
-            if key == self._cache_key:
-                return self._entries
+            key = None
+            if not force_read:
+                stat = self.path.stat()
+                key = (stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size, stat.st_ino)
+                cached_key, cached_entries = self._cache
+                if key == cached_key:
+                    return cached_entries
             entries = json.loads(self.path.read_text(encoding="utf-8"))
         except FileNotFoundError:
-            self._cache_key = None
-            self._entries = {}
+            if force_read:
+                raise
+            self._cache = (None, {})
             return {}
         except (ValueError, RecursionError):
             raise ValueError("Invalid satellite registry.") from None
@@ -127,18 +138,53 @@ class SatelliteRegistry:
             raise ValueError("Invalid satellite registry.")
         clean: dict[str, dict[str, str]] = {}
         for room, entry in entries.items():
-            if room != normalize_room(room) or not isinstance(entry, dict):
+            if room != normalize_room(room, known_rooms=self._known_rooms) or not isinstance(entry, dict):
                 raise ValueError("Invalid satellite registry entry.")
             digest, created_at = entry.get("token_sha256"), entry.get("created_at")
             if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest) or not isinstance(created_at, str):
                 raise ValueError("Invalid satellite registry entry.")
             clean[room] = {"token_sha256": digest, "created_at": created_at}
-        self._entries = clean
-        self._cache_key = key
+        if not force_read:
+            self._cache = (key, clean)
         return clean
 
+    async def refresh_async(self) -> None:
+        started = time.monotonic()
+        self._refresh_gen += 1
+        gen = self._refresh_gen
+        try:
+            snapshot = await asyncio.to_thread(self._load, force_read=True)
+        except (OSError, ValueError):
+            if gen == self._refresh_gen:
+                self.invalidate_snapshot()
+            raise
+        if gen == self._refresh_gen:
+            self._snapshot = snapshot
+            self._snapshot_ts = started
+
+    def invalidate_snapshot(self) -> None:
+        self._refresh_gen += 1
+        self._snapshot = None
+        self._snapshot_ts = 0.0
+
+    def is_digest_valid_cached(self, room: str, token_sha256: str, *, max_age_s: float = 5.0) -> bool:
+        if self._snapshot is None or time.monotonic() - self._snapshot_ts > max_age_s:
+            return False
+        entry = self._snapshot.get(room)
+        try:
+            return entry is not None and hmac.compare_digest(entry["token_sha256"], token_sha256)
+        except TypeError:
+            return False
+
+    def authenticate_cached(self, token: str) -> str | None:
+        if not token or self._snapshot is None:
+            return None
+        digest = hashlib.sha256(token.encode("utf-8")).hexdigest()
+        matches = [room for room in self._snapshot if self.is_digest_valid_cached(room, digest)]
+        return matches[0] if len(matches) == 1 else None
+
     def provision(self, room: str) -> str:
-        room = normalize_room(room)
+        room = normalize_room(room, known_rooms=self._known_rooms)
         entries = self._load().copy()
         token = secrets.token_urlsafe(32)
         entries[room] = {
@@ -146,7 +192,10 @@ class SatelliteRegistry:
             "created_at": datetime.now(UTC).isoformat(),
         }
         _atomic_write(self.path, json.dumps(entries, indent=2).encode("utf-8"), suffix=".satellites.tmp")
-        self._cache_key = None
+        self._cache = (None, {})
+        self._refresh_gen += 1
+        self._snapshot = entries
+        self._snapshot_ts = time.monotonic()
         return token
 
     def is_digest_valid(self, room: str, token_sha256: str) -> bool:

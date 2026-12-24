@@ -1,9 +1,12 @@
 """Private, installation-specific Home Assistant inventory."""
 
+import re
 from pathlib import Path
 from typing import Self
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+KNOWN_ROOMS = frozenset({"office", "living_room", "kitchen", "bedroom", "downstairs", "stairs"})
 
 
 class HouseConfig(BaseModel):
@@ -51,10 +54,16 @@ class HouseConfig(BaseModel):
         "stairs": "light.upstairs",
     })
     device_cheatsheet: str = Field(default_factory=lambda data: "Writable devices: " + ", ".join(data["write_entities"]))
-    room_speakers: dict[str, str] = Field(default_factory=lambda: {
-        "living_room": "media_player.living_room", "kitchen": "media_player.kitchen",
-        "upstairs": "media_player.upstairs",
-    })
+    @field_validator("room_device_hints")
+    @classmethod
+    def validate_room_keys(cls, hints: dict[str, str]) -> dict[str, str]:
+        if any(not re.fullmatch(r"[a-z0-9_]{1,64}", room) for room in hints):
+            raise ValueError("Room keys must use lowercase ASCII letters, digits or underscores.")
+        return hints
+
+    @property
+    def rooms(self) -> frozenset[str]:
+        return KNOWN_ROOMS.union(self.room_device_hints)
 
     @property
     def fireplace_entities(self) -> tuple[str, str, str]:

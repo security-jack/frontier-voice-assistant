@@ -9,4 +9,5 @@ def isolate_house_config(tmp_path_factory):
         monkeypatch.setenv("HOUSE_CONFIG_PATH", str(directory / "house_config.json"))
         monkeypatch.setenv("ESPHOME_SATELLITES_PATH", str(directory / "esphome_satellites.json"))
         monkeypatch.delenv("TIMER_CHIME_PATH", raising=False)
+        monkeypatch.delenv("CREDENTIALS_DIRECTORY", raising=False)
         yield

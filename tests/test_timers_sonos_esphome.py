@@ -13,6 +13,7 @@ from unittest.mock import AsyncMock, Mock
 import numpy as np
 import pytest
 import respx
+import soxr
 from aioesphomeapi import VoiceAssistantEventType as Event
 from google.genai import types
 from pydantic import ValidationError
@@ -1049,9 +1050,7 @@ def test_settings_accepts_distinct_debug_and_esphome_satellites_paths(tmp_path):
 
 def _expected_resample_24k_to_16k(pcm24: bytes) -> bytes:
     samples = np.frombuffer(pcm24, dtype="<i2")
-    count = round(len(samples) * MIC_RATE / PLAY_RATE)
-    positions = np.arange(count) * PLAY_RATE / MIC_RATE
-    return np.rint(np.interp(positions, np.arange(len(samples)), samples)).astype("<i2").tobytes()
+    return soxr.resample(samples, PLAY_RATE, MIC_RATE, quality="HQ").astype("<i2").tobytes()
 
 
 def _ramp_pcm24(frames: int) -> bytes:

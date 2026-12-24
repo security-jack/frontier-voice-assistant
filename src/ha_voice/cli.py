@@ -8,6 +8,8 @@ import time
 from contextlib import AsyncExitStack
 from pathlib import Path
 
+from pydantic import ValidationError
+
 from .alarm_guard import ALARM_STATES, AlarmGuard, fetch_alarm_state
 from .audio import MIC_RATE, AudioBackendError, AudioEngine, collect_pcm, list_audio_devices, resolve_devices, run_loopback_test
 from .config import Settings
@@ -16,7 +18,7 @@ from .ha_client import HomeAssistantClient
 from .hub_server import VoiceHubServer
 from .live_client import LiveClient, list_live_models
 from .ota import OtaError, OtaSlotManager, build_ota_release, init_ota_keys
-from .policy import KNOWN_ROOMS, normalize_room
+from .policy import UnknownRoomError, normalize_room
 from .satellite_client import SatelliteClient
 from .satellite_protocol import SatelliteRegistry, init_hub_tls
 from .telemetry import TelemetryRecorder, pcm_stats
@@ -99,9 +101,14 @@ async def _run(args: argparse.Namespace, settings: Settings) -> int:
         print(f"Hub TLS ready. Copy only the CA certificate to your satellites: {ca_cert}")
         return 0
     if args.provision_satellite is not None:
-        room = normalize_room(args.provision_satellite)
-        token = SatelliteRegistry(settings.satellites_path).provision(room)
-        print(f"Satellite token for {room} (shown once; set SATELLITE_TOKEN securely):\n{token}", flush=True)
+        if not sys.stdout.isatty() and not getattr(args, "allow_non_tty_token", False):
+            print("Refusing to print a satellite token to non-TTY stdout. Use --allow-non-tty-token to opt in.",
+                  file=sys.stderr)
+            return 1
+        rooms = settings.house_config.rooms
+        room = normalize_room(args.provision_satellite, known_rooms=rooms)
+        token = SatelliteRegistry(settings.satellites_path, known_rooms=rooms).provision(room)
+        print(f"Satellite token for {room} (shown once; store it securely):\n{token}", flush=True)
         return 0
     telemetry = None
     if settings.debug_telemetry:
@@ -173,7 +180,7 @@ async def _run(args: argparse.Namespace, settings: Settings) -> int:
         ha = await stack.enter_async_context(HomeAssistantClient(settings))
         google = await stack.enter_async_context(GoogleWorkspaceClient(settings))
         guard = AlarmGuard(settings, telemetry=telemetry) if settings.alarm_guard_required else None
-        timers = TimerManager(on_expire=lambda timer: live.play_timer_alert(timer))
+        timers = TimerManager(on_expire=lambda timer: live.play_timer_alert(timer), known_rooms=settings.house_config.rooms)
         live = LiveClient(settings, ha, google=google, alarm_guard=guard, telemetry=telemetry, timers=timers)
         stack.push_async_callback(timers.aclose)
         if guard is not None:
@@ -196,10 +203,12 @@ async def _run(args: argparse.Namespace, settings: Settings) -> int:
                 ignore_voice_before_ts = 0.0
                 if wake_chime:
                     audio.enqueue_output(wake_chime)
+                    audio.finish_response()
                     ignore_voice_before_ts = time.monotonic() + 0.15
                 await live.run_session(audio=audio, ignore_voice_before_ts=ignore_voice_before_ts)
                 if sleep_chime and (alarm_allows is None or alarm_allows()):
                     audio.enqueue_output(sleep_chime)
+                    audio.finish_response()
                 await drain_cooldown(audio, detector, settings.wake_word_cooldown_s)
         while args.once or await _wait_for_enter():
             print(f"Requested {settings.gemini_model} session. Ctrl+C to exit.", flush=True)
@@ -282,6 +291,7 @@ def main() -> int:
     actions.add_argument("--satellite", action="store_true", help="Connect local audio to the hub using SATELLITE_TOKEN.")
     actions.add_argument("--init-hub-tls", action="store_true", help="Generate a local hub CA and server certificate.")
     actions.add_argument("--provision-satellite", metavar="ROOM", help="Create or rotate a room's satellite token.")
+    parser.add_argument("--allow-non-tty-token", action="store_true", help="Allow provisioning to print to non-TTY stdout.")
     actions.add_argument("--init-ota-keys", action="store_true", help="Generate an offline OTA signing keypair.")
     actions.add_argument("--build-ota-release", type=Path, metavar="WHEEL", help="Build a signed OTA release from a wheel.")
     actions.add_argument("--ota-check-rollback", action="store_true", help="Roll back an unhealthy OTA slot.")
@@ -292,7 +302,7 @@ def main() -> int:
                         help="Append new samples to an existing speaker profile (e.g. from across the room).")
     parser.add_argument("--once", action="store_true", help="Start one session immediately.")
     parser.add_argument("--push-to-talk", action="store_true", help="With --run, press Enter to start each session.")
-    parser.add_argument("--room", choices=sorted(KNOWN_ROOMS),
+    parser.add_argument("--room",
                         help="Room name for this device (use 'office' for Gmail and Google Calendar tools).")
     parser.add_argument("--wake-word", type=str.lower, choices=tuple(WAKE_MODELS), help="Override the wake word model.")
     parser.add_argument("--wake-threshold", type=float, metavar="FLOAT", help="Override the wake cutoff (0 to 1).")
@@ -319,11 +329,8 @@ def main() -> int:
         parser.error("--push-to-talk requires --run")
     if args.hub_url is not None and not args.satellite:
         parser.error("--hub-url requires --satellite")
-    if args.provision_satellite is not None:
-        try:
-            args.provision_satellite = normalize_room(args.provision_satellite)
-        except ValueError:
-            parser.error("--provision-satellite requires a known room")
+    if args.allow_non_tty_token and args.provision_satellite is None:
+        parser.error("--allow-non-tty-token requires --provision-satellite")
     if args.wake_threshold is not None and not 0 <= args.wake_threshold <= 1:
         parser.error("--wake-threshold must be between 0 and 1")
     logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
@@ -370,16 +377,31 @@ def main() -> int:
             overrides["voice_id_enabled"] = False
         if args.no_alarm_guard:
             overrides["alarm_guard_enabled"] = False
-        settings = Settings(
-            _env_file=".env" if args.use_dotenv and not args.cost else None, **overrides,  # type: ignore[call-arg, arg-type]
-        )
+        try:
+            settings = Settings(
+                _env_file=".env" if args.use_dotenv and not args.cost else None, **overrides,  # type: ignore[call-arg, arg-type]
+            )
+        except ValidationError as exc:
+            if args.room is not None and any(
+                isinstance(error.get("ctx", {}).get("error"), UnknownRoomError)
+                for error in exc.errors(include_input=False)
+            ):
+                parser.error("--room requires a known room")
+            raise
         logging.getLogger("ha_voice").setLevel(logging.DEBUG if settings.debug_telemetry else logging.NOTSET)
         if args.no_alarm_guard and not settings.ha_dry_run:
             parser.error("--no-alarm-guard requires Home Assistant dry-run mode")
         if args.no_voice_id and not settings.ha_dry_run:
             parser.error("--no-voice-id requires Home Assistant dry-run mode")
-        if args.satellite and not settings.satellite_token:
-            parser.error("--satellite requires SATELLITE_TOKEN")
+        if args.provision_satellite is not None:
+            try:
+                args.provision_satellite = normalize_room(args.provision_satellite, known_rooms=settings.house_config.rooms)
+            except ValueError:
+                parser.error("--provision-satellite requires a known room")
+        if args.satellite:
+            settings.satellite_token = settings.resolve_satellite_token()
+            if not settings.satellite_token:
+                parser.error("--satellite requires SATELLITE_TOKEN or the systemd satellite_token credential")
         return asyncio.run(_run(args, settings))
     except KeyboardInterrupt:
         print("\nStopped.")

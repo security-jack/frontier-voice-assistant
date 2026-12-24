@@ -36,11 +36,13 @@ from .wake_word import TIMER_CHIME_MAX_SECONDS, make_timer_chime
 
 log = logging.getLogger(__name__)
 _CLEAR_OUTPUT = encode_control("clear_output")
+_OUTPUT_END = encode_control("output_end")
 _SLEEP_END = encode_control("session_end", play_sleep_chime=True)
 _SILENT_END = encode_control("session_end", play_sleep_chime=False)
 _OUTBOUND_LIMIT = 64
 _MAX_CONNECTIONS = 16
 _AUTH_RECHECK_S = 1.0
+_REGISTRY_REFRESH_TIMEOUT_S = 1.0
 
 
 def _control_type(frame: str) -> str | None:
@@ -54,12 +56,19 @@ def _control_type(frame: str) -> str | None:
 class RemoteAudioBridge:
     """Event-loop-only PCM bridge compatible with the Live audio session."""
 
-    def __init__(self, send_queue: asyncio.Queue[str | bytes] | None = None, *, vad_rms: float = 90.0):
+    def __init__(
+        self, send_queue: asyncio.Queue[str | bytes] | None = None, *, vad_rms: float = 90.0, output_end: bool = False,
+    ):
         self.mic_queue: asyncio.Queue[tuple[bytes, float]] = asyncio.Queue(maxsize=60)
         self.send_queue = send_queue if send_queue is not None else asyncio.Queue(maxsize=_OUTBOUND_LIMIT)
         self._vad_rms = vad_rms
         self._last_speech = time.monotonic()
         self._playback_until = 0.0
+        self.dropped_output_chunks = 0
+        self.dropped_output_bytes = 0
+        self._warned_drop = False
+        self._supports_output_end = output_end
+        self._sent_audio = False
 
     def feed_mic(self, pcm16: bytes, captured_ts: float) -> None:
         if is_voiced(pcm16, self._vad_rms):
@@ -76,18 +85,35 @@ class RemoteAudioBridge:
             limit = self.send_queue.maxsize or _OUTBOUND_LIMIT
             audio_limit = limit - 2 if limit > 2 else limit
             if self.send_queue.qsize() >= audio_limit:
+                dropped = len(pcm24k_bytes) - offset
+                self.dropped_output_bytes += dropped
+                self.dropped_output_chunks += (dropped + MAX_AUDIO_PCM - 1) // MAX_AUDIO_PCM
+                if not self._warned_drop:
+                    self._warned_drop = True
+                    log.warning("Hub output queue congested; dropping satellite audio.")
                 return
             pcm = pcm24k_bytes[offset:offset + MAX_AUDIO_PCM]
             self.send_queue.put_nowait(pack_audio(AUDIO_DOWN, pcm))
+            self._sent_audio = True
             self._playback_until = max(self._playback_until, time.monotonic()) + len(pcm) / (2 * PLAY_RATE)
+
+    def finish_response(self) -> None:
+        self._warned_drop = False
+        if self._supports_output_end and self._sent_audio and not self.send_queue.full():
+            self.send_queue.put_nowait(_OUTPUT_END)
+        self._sent_audio = False
 
     def clear_output(self) -> None:
         self._playback_until = 0.0
+        self._warned_drop = False
+        self._sent_audio = False
         # Preserve other controls, but don't grant a start that hasn't reached the speaker yet.
         controls: list[str] = []
         while not self.send_queue.empty():
             message = self.send_queue.get_nowait()
-            if isinstance(message, str) and _control_type(message) not in {"clear_output", "session_start", "timer_alert"}:
+            if isinstance(message, str) and _control_type(message) not in {
+                "clear_output", "session_start", "timer_alert", "output_end",
+            }:
                 controls.append(message)
         for message in controls:
             self.send_queue.put_nowait(message)
@@ -133,7 +159,9 @@ class _Satellite:
     ota_task: asyncio.Task[None] | None = None
     ota_interrupted: bool = False
     timer_alerts: bool = False
+    output_end: bool = False
     timer_alert_until: float = 0.0
+    playback_epoch: int = 0
 
     def control(self, msg_type: str, **fields: Any) -> bool:
         try:
@@ -157,12 +185,13 @@ class VoiceHubServer:
     def __init__(self, settings: Settings, *, telemetry: TelemetryRecorder | None = None):
         self.settings = settings
         self.telemetry = telemetry
-        self.registry = SatelliteRegistry(settings.satellites_path)
+        self._known_rooms = settings.house_config.rooms
+        self.registry = SatelliteRegistry(settings.satellites_path, known_rooms=self._known_rooms)
         self.alarm_guard = AlarmGuard(settings, on_alarm_armed=self._on_alarm_armed, telemetry=telemetry)
         self.ha: HomeAssistantClient
         self.google: GoogleWorkspaceClient
         self.voice_verifier: ParallelVoiceVerifier | None = None
-        self.timers = TimerManager(on_expire=self._on_timer_expired)
+        self.timers = TimerManager(on_expire=self._on_timer_expired, known_rooms=self._known_rooms)
         self.esphome: EsphomeSatelliteManager | None = None
         self._satellites: dict[str, _Satellite] = {}
         self._candidates: dict[_Satellite | _EsphomeWake, float] = {}
@@ -199,8 +228,14 @@ class VoiceHubServer:
             log.error("Move the legacy CA private key out of the server TLS directory before starting the hub.")
             raise FileExistsError("Legacy CA private key in server TLS directory.")
         tls = make_server_ssl_context(self.settings.hub_tls_cert_path, self.settings.hub_tls_key_path)
-        esphome_configs = load_esphome_satellites(self.settings.esphome_satellites_path)
+        esphome_configs = load_esphome_satellites(self.settings.esphome_satellites_path, known_rooms=self._known_rooms)
         async with AsyncExitStack() as stack:
+            try:
+                await self._refresh_registry_once()
+            except FileNotFoundError:
+                pass  # Fresh installs may provision the first room after startup.
+            refresh = asyncio.create_task(self._refresh_registry())
+            stack.push_async_callback(self._stop_registry_refresh, refresh)
             self.ha = await stack.enter_async_context(HomeAssistantClient(self.settings))
             self.google = await stack.enter_async_context(GoogleWorkspaceClient(self.settings))
             if self.settings.voice_id_required:
@@ -234,6 +269,39 @@ class VoiceHubServer:
                     self._cancel_session()
                     await asyncio.gather(self._session_task, return_exceptions=True)
 
+    async def _refresh_registry_once(self) -> None:
+        try:
+            await asyncio.wait_for(self.registry.refresh_async(), timeout=_REGISTRY_REFRESH_TIMEOUT_S)
+        except TimeoutError:
+            self.registry.invalidate_snapshot()
+            raise
+
+    async def _refresh_registry(self) -> None:
+        failed = False
+        loop = asyncio.get_running_loop()
+        next_refresh = loop.time() + _AUTH_RECHECK_S
+        while True:
+            await asyncio.sleep(max(0.0, next_refresh - loop.time()))
+            try:
+                await self._refresh_registry_once()
+            except (OSError, ValueError):
+                if not failed:
+                    log.warning("Satellite registry refresh failed; authentication is locked.")
+                failed = True
+            else:
+                failed = False
+            for satellite in tuple(self._satellites.values()):
+                self._verify_link(satellite)
+            next_refresh += _AUTH_RECHECK_S
+            now = loop.time()
+            if next_refresh < now:
+                next_refresh += math.ceil((now - next_refresh) / _AUTH_RECHECK_S) * _AUTH_RECHECK_S
+
+    @staticmethod
+    async def _stop_registry_refresh(task: asyncio.Task[None]) -> None:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
     def _authenticate(self, socket: ServerConnection, request: Request) -> Response | None:
         if len(self._satellites) >= self.max_connections:
             return socket.respond(HTTPStatus.SERVICE_UNAVAILABLE, "Satellite connection limit reached.\n")
@@ -242,7 +310,7 @@ class VoiceHubServer:
         except MultipleValuesError:
             header = ""
         scheme, _, token = header.partition(" ")
-        room = self.registry.authenticate(token) if scheme.lower() == "bearer" else None
+        room = self.registry.authenticate_cached(token) if scheme.lower() == "bearer" else None
         if room is None or not isinstance(socket, _Connection):
             return socket.respond(HTTPStatus.UNAUTHORIZED, "Satellite authentication required.\n")
         socket.room = room
@@ -254,7 +322,7 @@ class VoiceHubServer:
             await socket.close(code=1008)
             return
         satellite = _Satellite(socket.room, socket, socket.token_sha256)
-        if not self.registry.is_digest_valid(satellite.room, satellite.token_sha256):
+        if not self.registry.is_digest_valid_cached(satellite.room, satellite.token_sha256):
             await socket.close(code=4401, reason="Satellite token revoked.")
             return
         previous = self._satellites.get(satellite.room)
@@ -307,7 +375,7 @@ class VoiceHubServer:
     def _verify_link(self, satellite: _Satellite) -> bool:
         if satellite.detached:
             return False
-        if self.registry.is_digest_valid(satellite.room, satellite.token_sha256):
+        if self.registry.is_digest_valid_cached(satellite.room, satellite.token_sha256):
             return True
         self._detach(satellite)
         satellite.revoked.set()
@@ -316,12 +384,13 @@ class VoiceHubServer:
     async def _write(self, satellite: _Satellite) -> None:
         while True:
             frame = await satellite.outbound.get()
+            epoch = satellite.playback_epoch
             async with satellite.send_lock:
                 kind = _control_type(frame) if isinstance(frame, str) else None
-                plays = kind in {"session_start", "timer_alert"} or isinstance(frame, bytes)
+                plays = kind in {"session_start", "timer_alert", "output_end"} or isinstance(frame, bytes)
                 if (plays or frame == _SLEEP_END) and not self._verify_link(satellite):
                     return
-                if not self.alarm_allows():
+                if epoch != satellite.playback_epoch or not self.alarm_allows():
                     if plays:
                         continue
                     if frame == _SLEEP_END:
@@ -396,7 +465,7 @@ class VoiceHubServer:
                 self._arbitration_task = asyncio.create_task(self._arbitrate())
 
     async def request_esphome_wake(self, room: str, bridge: EsphomeAudioBridge, rms: float = 0.0) -> bool:
-        room = normalize_room(room)
+        room = normalize_room(room, known_rooms=self._known_rooms)
         if not self.alarm_allows() or self._session_task is not None:
             return False
         if not math.isfinite(rms) or not 0.0 <= rms <= 32768.0:
@@ -433,6 +502,7 @@ class VoiceHubServer:
             raise ValueError("Invalid satellite hello version.") from None
         satellite.version, satellite.protocol = version, protocol
         satellite.timer_alerts = message.get("timer_alerts") is True
+        satellite.output_end = message.get("output_end") is True
         satellite.control("config", wake_threshold=self.settings.wake_word_threshold,
                           wake_chime_enabled=self.settings.wake_chime_enabled)
         satellite.ota_offer_task = asyncio.create_task(self._offer_ota(satellite))
@@ -561,7 +631,9 @@ class VoiceHubServer:
                 self._deny_wake(candidate, "lost_arbitration")
         bridge: RemoteAudioBridge | EsphomeAudioBridge
         if isinstance(winner, _Satellite):
-            bridge = RemoteAudioBridge(winner.outbound, vad_rms=self.settings.voice_id_vad_rms)
+            bridge = RemoteAudioBridge(
+                winner.outbound, vad_rms=self.settings.voice_id_vad_rms, output_end=winner.output_end,
+            )
             if not winner.control("session_start", play_chime=self.settings.wake_chime_enabled):
                 return
             winner.bridge = bridge
@@ -610,9 +682,14 @@ class VoiceHubServer:
         finally:
             if satellite.bridge is bridge:
                 self._end_session(satellite, completed=completed)
+            if isinstance(bridge, RemoteAudioBridge) and bridge.dropped_output_chunks:
+                self._emit("hub_output_dropped", room=satellite.room, dropped_chunks=bridge.dropped_output_chunks,
+                           dropped_bytes=bridge.dropped_output_bytes)
             self._emit("hub_session_ended", room=satellite.room)
 
-    def _end_session(self, satellite: _Satellite | _EsphomeWake, *, completed: bool) -> None:
+    def _end_session(
+        self, satellite: _Satellite | _EsphomeWake, *, completed: bool, output_cleared: bool = False,
+    ) -> None:
         if isinstance(satellite, _EsphomeWake):
             satellite.bridge.end_run()
             return
@@ -621,7 +698,7 @@ class VoiceHubServer:
             return
         satellite.bridge = None
         normal_end = completed and self.alarm_allows()
-        if not normal_end:
+        if not normal_end and not output_cleared:
             bridge.clear_output()
         satellite.control("session_end", play_sleep_chime=normal_end and self.settings.wake_chime_enabled)
 
@@ -629,18 +706,23 @@ class VoiceHubServer:
         for satellite in self._satellites.values():
             if satellite.ota_task is not None:
                 satellite.ota_interrupted = True
-            # Do not replay an alert queued before the lock if the alarm disarms
-            # while a slow connection is still draining its outbound queue.
-            queued: list[str | bytes] = []
+            satellite.playback_epoch += 1
+            satellite.timer_alert_until = 0.0
+            queued: list[str] = []
             while not satellite.outbound.empty():
                 frame = satellite.outbound.get_nowait()
-                if not isinstance(frame, str) or _control_type(frame) != "timer_alert":
-                    queued.append(frame)
+                if isinstance(frame, str) and _control_type(frame) not in {
+                    "clear_output", "session_start", "timer_alert", "output_end",
+                }:
+                    queued.append(_SILENT_END if frame == _SLEEP_END else frame)
+            # Prioritise the kill switch over queued control messages. If
+            # controls alone saturate the link, close it rather than lose one.
+            satellite.outbound.put_nowait(_CLEAR_OUTPUT)
             for frame in queued:
+                if satellite.outbound.full():
+                    satellite.overloaded.set()
+                    break
                 satellite.outbound.put_nowait(frame)
-            if satellite is not self._active and satellite.timer_alert_until > time.monotonic():
-                satellite.timer_alert_until = 0.0
-                satellite.control("clear_output")
         for candidate in self._candidates:
             self._deny_wake(candidate, "alarm_locked")
         self._cancel_arbitration()
@@ -649,5 +731,5 @@ class VoiceHubServer:
         if self.voice_verifier is not None:
             self.voice_verifier.clear_grace()
         if self._active is not None:
-            self._end_session(self._active, completed=False)
+            self._end_session(self._active, completed=False, output_cleared=True)
         self._cancel_session()

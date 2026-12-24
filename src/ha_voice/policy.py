@@ -1,11 +1,11 @@
 """Room and verified-speaker policy for the voice assistant's tools."""
 
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from dataclasses import dataclass
 
 from .house_config import DEFAULT_HOUSE, HouseConfig
+from .house_config import KNOWN_ROOMS as KNOWN_ROOMS
 
-KNOWN_ROOMS = frozenset({"office", "living_room", "kitchen", "bedroom", "downstairs", "stairs"})
 OFFICE_ROOMS = frozenset({"office"})
 OFFICE_ONLY_TOOLS = frozenset({"gmail_search", "gmail_read_message", "gmail_create_draft", "calendar_list_events"})
 TIMER_ACTION_TOOLS = frozenset({"timer_set", "timer_cancel"})
@@ -15,15 +15,20 @@ BASE_TOOLS = frozenset({
 }) | TIMER_ACTION_TOOLS
 
 
-def normalize_room(room: str) -> str:
+class UnknownRoomError(ValueError):
+    pass
+
+
+def normalize_room(room: str, *, known_rooms: Collection[str] = KNOWN_ROOMS) -> str:
     room = room.strip().lower()
-    if room not in KNOWN_ROOMS:
-        raise ValueError("Unknown room.")
+    if room not in known_rooms:
+        raise UnknownRoomError("Unknown room.")
     return room
 
 
-def tools_for_room(room: str) -> frozenset[str]:
-    return BASE_TOOLS | OFFICE_ONLY_TOOLS if normalize_room(room) in OFFICE_ROOMS else BASE_TOOLS
+def tools_for_room(room: str, *, house: HouseConfig | None = None) -> frozenset[str]:
+    normalized = normalize_room(room, known_rooms=house.rooms if house is not None else KNOWN_ROOMS)
+    return BASE_TOOLS | OFFICE_ONLY_TOOLS if normalized in OFFICE_ROOMS else BASE_TOOLS
 
 
 def resolve_speaker_role(speaker: str | None, speaker_roles: Mapping[str, str]) -> str:
@@ -49,7 +54,8 @@ def authorize_action(
     tool_name: str, *, room: str, speaker: str | None, tier: str,
     speaker_roles: Mapping[str, str], entity_id: str | None = None, house: HouseConfig = DEFAULT_HOUSE,
 ) -> PolicyDecision:
-    if tool_name not in tools_for_room(room):
+    room = normalize_room(room, known_rooms=house.rooms)
+    if tool_name not in tools_for_room(room, house=house):
         return PolicyDecision(False, f"Tool {tool_name} is not available in room {room}.")
     role = resolve_speaker_role(speaker, speaker_roles)
     if tool_name in OFFICE_ONLY_TOOLS:

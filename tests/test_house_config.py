@@ -10,7 +10,7 @@ from ha_voice.ha_client import HomeAssistantClient, SafetyError
 from ha_voice.house_config import HouseConfig, load_house_config
 from ha_voice.live_client import LiveClient
 from ha_voice.policy import authorize_action
-from ha_voice.safety import check_completion_speaker, check_write_allowed
+from ha_voice.safety import check_write_allowed
 from ha_voice.voice_id import VoiceVerdict
 
 
@@ -56,7 +56,6 @@ async def test_house_config_overrides_are_used_without_overriding_permanent_bloc
         "aliases": {"desk lamp": "light.desk", "driveway": "camera.driveway", "entry lock": "lock.entry"},
         "room_device_hints": {"office": "Use the desk lamp"},
         "device_cheatsheet": "Desk lamp: light.desk.",
-        "room_speakers": {"office": "media_player.desk"},
         "fireplace_on": "button.heater_start",
         "fireplace_off": "button.heater_acknowledge_fault",
         "fireplace_level": "select.heater_output",
@@ -89,8 +88,6 @@ async def test_house_config_overrides_are_used_without_overriding_permanent_bloc
             "fireplace", "select_option", {"option": "Low"}, alarm_guard=alarm, voice_verdict=verdict,
         )
         assert result["entity_id"] == "select.heater_output"
-        assert check_completion_speaker("media_player.desk", house=house).allowed
-        assert not check_completion_speaker("media_player.living_room", house=house).allowed
         assert not authorize_action(
             "ha_control_entity", room="office", speaker="Alex", tier="grace",
             speaker_roles=settings.speaker_roles, entity_id="button.heater_start", house=house,

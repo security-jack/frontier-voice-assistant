@@ -21,6 +21,7 @@ dependencies = [
     "pymicro-wakeword>=2.5.0",
     "cryptography>=51.0.1",
     "aioesphomeapi>=45.6.2",
+    "soxr>=1.2.0",
 ]
 
 [project.scripts]
@@ -40,5 +41,5 @@ asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 
 [[tool.mypy.overrides]]
-module = ["sounddevice", "sherpa_onnx", "pymicro_wakeword"]
+module = ["sounddevice", "sherpa_onnx", "pymicro_wakeword", "soxr"]
 ignore_missing_imports = true

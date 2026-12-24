@@ -10,6 +10,9 @@ SupplementaryGroups=audio
 WorkingDirectory=/opt/ha-voice
 EnvironmentFile=/etc/ha-voice/satellite.env
 Environment=OTA_ROOT=/var/lib/ha-voice/ota_slots OTA_ENABLED=true
+LoadCredentialEncrypted=satellite_token:/etc/credstore.encrypted/ha-voice-satellite.cred
+UnsetEnvironment=SATELLITE_TOKEN
+LimitCORE=0
 StateDirectory=ha-voice
 StateDirectoryMode=0700
 ExecStartPre=/opt/ha-voice/venv/bin/ha-voice --ota-check-rollback --ota-boot

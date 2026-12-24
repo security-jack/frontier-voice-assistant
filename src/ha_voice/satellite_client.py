@@ -68,8 +68,9 @@ class SatelliteClient:
 
     async def run(self) -> int:
         settings = self.settings
-        if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", settings.satellite_token):
-            raise ValueError("Set SATELLITE_TOKEN to the provisioned token.")
+        token = settings.resolve_satellite_token()
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", token):
+            raise ValueError("Set SATELLITE_TOKEN or install the systemd satellite_token credential.")
         url = urlsplit(settings.satellite_hub_url)
         if (url.scheme != "wss" or not url.hostname or url.username is not None or url.password is not None
                 or url.query or url.fragment or url.port == 0):
@@ -96,11 +97,11 @@ class SatelliteClient:
                 try:
                     async with _NoRedirect(
                         settings.satellite_hub_url, ssl=tls, proxy=None,
-                        additional_headers={"Authorization": f"Bearer {settings.satellite_token}"},
+                        additional_headers={"Authorization": f"Bearer {token}"},
                         max_size=MAX_AUDIO_FRAME, max_queue=8, compression=None, close_timeout=2, logger=WIRE_LOGGER,
                     ) as socket:
                         await _send(socket, encode_control(
-                            "hello", version=__version__, protocol=PROTOCOL_VERSION, timer_alerts=True,
+                            "hello", version=__version__, protocol=PROTOCOL_VERSION, timer_alerts=True, output_end=True,
                         ))
                         offer = None
                         if slots is not None and not confirmed:
@@ -162,28 +163,9 @@ class SatelliteClient:
             while True:
                 done, _ = await asyncio.wait((wake, incoming), return_when=asyncio.FIRST_COMPLETED)
                 if incoming in done:
-                    frame = incoming.result()  # Propagate a disconnect even if nobody is speaking.
-                    if isinstance(frame, bytes):
-                        unpack_ota_chunk(frame)  # Discard a late chunk after an unsuccessful OTA.
-                    else:
-                        message = decode_control(frame)
-                        msg_type = message.get("type")
-                        if msg_type == "config":
-                            self._apply_config(detector, message)
-                        elif msg_type == "timer_alert":
-                            if wake not in done:
-                                pcm = make_timer_chime(self.settings.timer_chime_path)
-                                if pcm:
-                                    audio.enqueue_output(pcm)
-                                    self._timer_playing = True
-                        elif msg_type == "clear_output":
-                            audio.clear_output()
-                            self._timer_playing = False
-                        elif msg_type == "ota_available":
-                            if wake not in done and self._can_update(message):
-                                return message
-                        elif msg_type not in ("pong", "ota_begin", "ota_end", "ota_abort", "ota_denied"):
-                            raise ValueError("Unexpected idle satellite response.")
+                    offer = self._idle_frame(incoming.result(), audio, detector, allow_timer=wake not in done)
+                    if wake not in done and offer is not None:
+                        return offer
                     if wake not in done:
                         incoming = asyncio.create_task(socket.recv())
                         continue
@@ -192,6 +174,70 @@ class SatelliteClient:
             wake.cancel()
             incoming.cancel()
             await asyncio.gather(wake, incoming, return_exceptions=True)
+
+    def _idle_frame(
+        self, frame: str | bytes, audio: AudioEngine, detector: WakeWordDetector, *, allow_timer: bool = True,
+    ) -> dict[str, Any] | None:
+        if isinstance(frame, bytes):
+            if frame and frame[0] == AUDIO_DOWN:
+                unpack_audio(frame)
+            elif frame and frame[0] == OTA_CHUNK:
+                unpack_ota_chunk(frame)
+            else:
+                raise ValueError("Unexpected idle satellite binary frame.")
+            return None
+        message = decode_control(frame)
+        kind = message.get("type")
+        if kind == "clear_output":
+            self._clear_output(audio)
+        elif kind == "config":
+            self._apply_config(detector, message)
+        elif kind == "ota_available":
+            if self._can_update(message):
+                return message
+        elif kind == "timer_alert":
+            if allow_timer and (pcm := make_timer_chime(self.settings.timer_chime_path)):
+                self._play_clip(audio, pcm)
+                self._timer_playing = True
+        elif kind not in ("pong", "session_end", "output_end", "ota_begin", "ota_end", "ota_abort", "ota_denied"):
+            raise ValueError("Unexpected idle satellite response.")
+        return None
+
+    async def _cooldown(
+        self, socket: ClientConnection, audio: AudioEngine, detector: WakeWordDetector,
+    ) -> dict[str, Any] | None:
+        drain = asyncio.create_task(drain_cooldown(audio, detector, self.settings.wake_word_cooldown_s))
+        incoming = asyncio.create_task(socket.recv())
+        offer = None
+        try:
+            while True:
+                done, _ = await asyncio.wait((drain, incoming), return_when=asyncio.FIRST_COMPLETED)
+                if incoming in done:
+                    offer = self._idle_frame(incoming.result(), audio, detector) or offer
+                if drain in done:
+                    drain.result()
+                    return offer
+                incoming = asyncio.create_task(socket.recv())
+        finally:
+            drain.cancel()
+            incoming.cancel()
+            await asyncio.gather(drain, incoming, return_exceptions=True)
+
+    def _clear_output(self, audio: AudioEngine) -> None:
+        if self._timer_playing:
+            self._stop_timer_audio(audio)
+        else:
+            audio.clear_output()
+
+    @staticmethod
+    def _finish_playback(audio: AudioEngine) -> None:
+        if (finish := getattr(audio, "finish_response", None)) is not None:
+            finish()
+
+    @classmethod
+    def _play_clip(cls, audio: AudioEngine, pcm: bytes) -> None:
+        audio.enqueue_output(pcm)
+        cls._finish_playback(audio)
 
     async def _request_session(
         self, socket: ClientConnection, audio: AudioEngine, prob: float, rms: float,
@@ -220,11 +266,11 @@ class SatelliteClient:
                         raise ValueError("Expected a satellite session decision.")
                     decision = decode_control(raw)
                     if decision.get("type") == "clear_output":
-                        audio.clear_output()
+                        self._clear_output(audio)
                     elif decision.get("type") == "config":
                         self._apply_config(detector, decision)
                     elif decision.get("type") in (
-                        "ota_available", "ota_begin", "ota_end", "ota_abort", "ota_denied", "timer_alert",
+                        "ota_available", "ota_begin", "ota_end", "ota_abort", "ota_denied", "timer_alert", "output_end",
                     ):
                         continue
                     elif decision.get("type") == "session_end":
@@ -260,7 +306,9 @@ class SatelliteClient:
                     continue
                 message = decode_control(frame)
                 if message.get("type") == "clear_output":
-                    audio.clear_output()
+                    self._clear_output(audio)
+                elif message.get("type") == "output_end":
+                    self._finish_playback(audio)
                 elif message.get("type") == "config":
                     self._apply_config(detector, message)
                 elif message.get("type") in (
@@ -309,7 +357,9 @@ class SatelliteClient:
         except OtaError:
             return False
 
-    async def _receive_ota(self, socket: ClientConnection, offer: dict[str, Any]) -> bool:
+    async def _receive_ota(
+        self, socket: ClientConnection, offer: dict[str, Any], *, audio: AudioEngine | None = None,
+    ) -> bool:
         slots = self.ota_slot_manager
         version = offer.get("version")
         if slots is None or not isinstance(version, str):
@@ -318,12 +368,24 @@ class SatelliteClient:
             version_key = parse_version(version)
         except OtaError:
             return False
+
+        async def recv_frame() -> dict[str, Any] | bytes:
+            raw = await socket.recv()
+            if isinstance(raw, bytes):
+                return raw
+            message = decode_control(raw)
+            if message.get("type") == "clear_output":
+                if audio is not None:
+                    self._clear_output(audio)
+                raise OtaError("OTA interrupted by a playback clear.")
+            return message
+
         self.ota_busy = True
         try:
             async with asyncio.timeout(60):
                 await _send(socket, encode_control("ota_request", version=version))
-                raw = await socket.recv()
-                begin = decode_control(raw) if isinstance(raw, str) else {}
+                frame = await recv_frame()
+                begin = frame if isinstance(frame, dict) else {}
                 size, encoded, signature = begin.get("size"), begin.get("manifest_b64"), begin.get("sig_b64")
                 if (begin.get("type") != "ota_begin" or type(size) is not int
                         or not 1 <= size <= MAX_OTA_WHEEL_BYTES or size != offer.get("size")
@@ -340,7 +402,7 @@ class SatelliteClient:
                 digest = hashlib.sha256()
                 payload = bytearray()
                 while True:
-                    frame = await socket.recv()
+                    frame = await recv_frame()
                     if isinstance(frame, bytes):
                         chunk = unpack_ota_chunk(frame)
                         if len(payload) + len(chunk) > size:
@@ -348,8 +410,7 @@ class SatelliteClient:
                         digest.update(chunk)
                         payload.extend(chunk)
                         continue
-                    end = decode_control(frame)
-                    if end.get("type") != "ota_end" or len(payload) != size or end.get("sha256") != manifest.sha256:
+                    if frame.get("type") != "ota_end" or len(payload) != size or frame.get("sha256") != manifest.sha256:
                         raise OtaError("OTA transfer was interrupted.")
                     break
             if not hmac.compare_digest(digest.hexdigest(), manifest.sha256.lower()):
@@ -382,7 +443,7 @@ class SatelliteClient:
             initial_offer = None
             if isinstance(wake, dict):
                 self._stop_timer_audio(audio)
-                if await self._receive_ota(socket, wake):
+                if await self._receive_ota(socket, wake, audio=audio):
                     return True
                 _discard_mic(audio)
                 detector.reset()
@@ -395,10 +456,12 @@ class SatelliteClient:
                 detector.reset()
                 continue
             if self._wake_chime_enabled and decision.get("play_chime") is True:
-                audio.enqueue_output(make_wake_chime())
-            if await self._stream(socket, audio, buffered, detector=detector) and self._wake_chime_enabled:
-                audio.enqueue_output(make_sleep_chime())
-            await drain_cooldown(audio, detector, self.settings.wake_word_cooldown_s)
+                self._play_clip(audio, make_wake_chime())
+            play_sleep_chime = await self._stream(socket, audio, buffered, detector=detector)
+            self._finish_playback(audio)
+            if play_sleep_chime and self._wake_chime_enabled:
+                self._play_clip(audio, make_sleep_chime())
+            initial_offer = await self._cooldown(socket, audio, detector)
 
     def _stop_timer_audio(self, audio: AudioEngine) -> None:
         if self._timer_playing:
