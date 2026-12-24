@@ -6,7 +6,7 @@
       "category": "lists",
       "description": "AnyList grocery and shopping lists",
       "access": "public",
-      "read_tools": ["get_list_items", "get_list", "read_list", "list_items", "get_shopping_list", "get_lists"],
+      "read_tools": ["health_check", "shopping", "get_list_items", "get_list", "read_list", "list_items", "get_shopping_list", "get_lists"],
       "write_tools": ["add_item", "add_list_item", "add_to_list", "delete_item", "remove_item", "check_item"],
       "denied_tools": ["delete_list", "clear_list"],
       "untrusted_external": false
@@ -17,6 +17,7 @@
       "category": "pi",
       "description": "Host system health, CPU, temperature, disk, memory, and container status",
       "access": "admin",
+      "read_tools": ["pi_health_summary", "pi_patch_alerts", "pi_reboot_status", "pi_inventory", "pi_ha_soc_summary", "pi_ha_soc_alerts"],
       "untrusted_external": false
     },
     {
@@ -25,6 +26,7 @@
       "category": "deals",
       "description": "UK shopping deals, discounts, and vouchers",
       "access": "public",
+      "read_tools": ["get_feed", "list_popular_tags", "search_deals", "get_deal_details", "get_vouchers"],
       "untrusted_external": true
     },
     {
@@ -33,6 +35,7 @@
       "category": "finance",
       "description": "Stock quotes, market data, indices, and company news",
       "access": "public",
+      "read_tools": ["get_historical_stock_prices", "get_stock_info", "get_yahoo_finance_news", "get_stock_actions", "get_financial_statement", "get_holder_info", "get_option_expiration_dates", "get_option_chain", "get_recommendations", "get_key_ratios", "search_ticker"],
       "untrusted_external": true
     },
     {
@@ -41,6 +44,7 @@
       "category": "property",
       "description": "UK property listings and asking prices",
       "access": "public",
+      "read_tools": ["rm_resolve_location", "rm_search_properties", "rm_get_property_details", "rm_fetch_asset"],
       "untrusted_external": true
     },
     {
@@ -49,6 +53,7 @@
       "category": "property",
       "description": "Property listing price history and price reductions",
       "access": "public",
+      "read_tools": ["pt_get_price_history", "pt_analyze_price_reductions", "pt_analyze_batch_reductions"],
       "untrusted_external": true
     },
     {
@@ -57,6 +62,7 @@
       "category": "property",
       "description": "UK Land Registry completed sold house prices and area comps",
       "access": "public",
+      "read_tools": ["lr_list_datasets", "lr_get_dataset_metadata", "lr_get_download_url", "lr_get_dataset_history", "lr_search_sold_prices", "lr_calculate_area_comps"],
       "untrusted_external": true
     },
     {
@@ -65,6 +71,7 @@
       "category": "property",
       "description": "UK school lookups and Ofsted ratings",
       "access": "public",
+      "read_tools": ["schools_near_postcode", "school_summary", "compare_schools", "ofsted_ratings"],
       "untrusted_external": true
     },
     {
@@ -73,6 +80,7 @@
       "category": "property",
       "description": "Neighbourhood, flood, transport, and local property context",
       "access": "public",
+      "read_tools": ["pc_resolve_location", "pc_get_planning_constraints", "pc_search_planning_applications", "pc_get_flood_alerts", "pc_get_local_crime_summary"],
       "untrusted_external": true
     }
   ]

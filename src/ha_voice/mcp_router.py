@@ -212,6 +212,18 @@ class McpLookupRouter:
         except Exception:
             return {"ok": False, "error": "AnyList is temporarily unavailable."}
         by_name = {tool.name: tool for tool in tools}
+        if "shopping" in by_name:
+            if alarm_allows is not None and not alarm_allows():
+                return {"ok": False, "error": "Home Assistant alarm interlock is locked."}
+            if still_current is not None and not still_current():
+                return {"ok": False, "error": "Voice turn is no longer active."}
+            args: dict[str, Any] = {"action": "list_items"}
+            if list_name:
+                args["list_name"] = printable_text(list_name, 80)
+            return await self.client.call_tool(
+                "anylist", "shopping", args, allow_write=False,
+                before_call=lambda: (alarm_allows is None or alarm_allows()) and (still_current is None or still_current()),
+            )
         chosen = next((by_name[name] for name in _ANYLIST_READ_CANDIDATES if name in by_name), None)
         if chosen is None:
             return {"ok": False, "error": "No readable AnyList tool found."}
@@ -219,7 +231,7 @@ class McpLookupRouter:
             return {"ok": False, "error": "Home Assistant alarm interlock is locked."}
         if still_current is not None and not still_current():
             return {"ok": False, "error": "Voice turn is no longer active."}
-        args: dict[str, Any] = {}
+        args = {}
         props = chosen.input_schema.get("properties", {}) if isinstance(chosen.input_schema, dict) else {}
         if list_name and isinstance(props, dict):
             for key in ("list_name", "name", "list"):
@@ -252,6 +264,18 @@ class McpLookupRouter:
         except Exception:
             return {"ok": False, "error": "AnyList is temporarily unavailable."}
         by_name = {tool.name: tool for tool in tools}
+        if "shopping" in by_name:
+            if alarm_allows is not None and not alarm_allows():
+                return {"ok": False, "error": "Home Assistant alarm interlock is locked."}
+            if still_current is not None and not still_current():
+                return {"ok": False, "error": "Voice turn is no longer active."}
+            args: dict[str, Any] = {"action": "add_item", "name": clean_item}
+            if list_name:
+                args["list_name"] = printable_text(list_name, 80)
+            return await self.client.call_tool(
+                "anylist", "shopping", args, allow_write=True,
+                before_call=lambda: (alarm_allows is None or alarm_allows()) and (still_current is None or still_current()),
+            )
         chosen = next((by_name[name] for name in _ANYLIST_ADD_CANDIDATES if name in by_name), None)
         if chosen is None:
             return {"ok": False, "error": "No AnyList add-item tool found."}
@@ -260,7 +284,7 @@ class McpLookupRouter:
         if still_current is not None and not still_current():
             return {"ok": False, "error": "Voice turn is no longer active."}
         props = chosen.input_schema.get("properties", {}) if isinstance(chosen.input_schema, dict) else {}
-        args: dict[str, Any] = {}
+        args = {}
         if isinstance(props, dict):
             item_key = next((k for k in ("item", "name", "item_name", "text", "title") if k in props), "item")
             args[item_key] = clean_item

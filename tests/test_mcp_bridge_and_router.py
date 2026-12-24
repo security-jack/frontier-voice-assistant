@@ -1944,6 +1944,22 @@ def test_sidecar_runtime_rejects_descriptor_without_root_owned_directory(sidecar
     fake.close.assert_called_once_with(17)
 
 
+async def test_anylist_unified_shopping_tool_read_and_add(tmp_path):
+    servers = {"anylist": _server_config("anylist", "lists", access="public", untrusted_external=False)}
+    tools = {"anylist": (_tool("anylist", "shopping", {"action": {"type": "string"}, "name": {"type": "string"}}),)}
+    router, mcp_client, genai, _settings, _keys = _setup_router(tmp_path, servers, tools=tools)
+    read_res = await router.anylist_read(list_name="Groceries", alarm_allows=lambda: True)
+    add_res = await router.anylist_add_item("Oat milk", list_name="Groceries", alarm_allows=lambda: True)
+    assert read_res["ok"] is True
+    assert add_res["ok"] is True
+    assert mcp_client.call_calls == [
+        {"server": "anylist", "tool": "shopping", "arguments": {"action": "list_items", "list_name": "Groceries"}, "allow_write": False},
+        {"server": "anylist", "tool": "shopping", "arguments": {"action": "add_item", "name": "Oat milk", "list_name": "Groceries"}, "allow_write": True},
+    ]
+    assert not genai.decisions.calls
+    assert not genai.models.calls
+
+
 def test_sidecar_secret_copy_uses_exclusive_relative_fds_and_handles_short_writes(sidecar_bridge, monkeypatch):
     fake = SimpleNamespace(
         O_RDONLY=0, O_NOFOLLOW=1, O_NONBLOCK=2, O_WRONLY=4, O_CREAT=8, O_EXCL=16,
