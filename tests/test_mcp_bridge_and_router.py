@@ -1237,6 +1237,7 @@ async def test_lookup_blocks_untrusted_answer_at_injection_threshold(tmp_path):
     )
     assert result == {
         "ok": False,
+        "restricted": False,
         "error": "External lookup output was blocked by the safety filter.",
     }
     assert len(genai.decisions.calls) == 2
@@ -2277,3 +2278,37 @@ async def test_sidecar_http_mcp_rejects_oversized_body(sidecar_bridge):
     assert status == 413
     assert json.loads(body) == {"error": "invalid body size"}
     assert bridge.messages == []
+
+
+def test_json_schema_to_genai_unwraps_anyof_nullable_arrays_and_integers():
+    from ha_voice.mcp_router import _json_schema_to_genai
+
+    schema = _json_schema_to_genai({
+        "type": "object",
+        "properties": {
+            "property_types": {
+                "anyOf": [{"type": "array", "items": {"type": "string"}}, {"type": "null"}],
+                "description": "Property types filter",
+            },
+            "max_price": {"anyOf": [{"type": "integer"}, {"type": "null"}]},
+        },
+        "required": ["property_types"],
+    })
+    assert schema.type == types.Type.OBJECT
+    assert schema.properties["property_types"].type == types.Type.ARRAY
+    assert schema.properties["property_types"].items.type == types.Type.STRING
+    assert schema.properties["property_types"].description == "Property types filter"
+    assert schema.properties["max_price"].type == types.Type.INTEGER
+
+
+async def test_public_lookup_error_preserves_restricted_false(tmp_path):
+    servers = {"hotukdeals": _server_config("hotukdeals", "deals", access="public")}
+    tools = {"hotukdeals": (_tool("hotukdeals", "search_deals"),)}
+    router, _mcp, _genai, _settings, _keys = _setup_router(
+        tmp_path, servers, tools=tools,
+        decisions_responses=[_route_answers("deals", 0.10)],
+        model_responses=[RuntimeError("worker down")],
+    )
+    res = await router.lookup("deals?", room="living_room", alarm_allows=lambda: True)
+    assert res["ok"] is False
+    assert res["restricted"] is False

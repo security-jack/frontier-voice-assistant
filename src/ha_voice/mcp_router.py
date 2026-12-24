@@ -72,6 +72,19 @@ def _json_schema_to_genai(schema: dict[str, Any], *, depth: int = 0) -> types.Sc
     """Convert an MCP JSON Schema object into a google.genai.types.Schema safely."""
     if depth > 4 or not isinstance(schema, dict):
         return types.Schema(type=types.Type.STRING)
+    if schema.get("type") is None:
+        for union_key in ("anyOf", "oneOf"):
+            branches = schema.get(union_key)
+            if isinstance(branches, list) and branches:
+                chosen_branch = next(
+                    (b for b in branches if isinstance(b, dict) and b.get("type") != "null"),
+                    None,
+                )
+                if chosen_branch is not None:
+                    merged = {**chosen_branch}
+                    if "description" in schema and "description" not in merged:
+                        merged["description"] = schema["description"]
+                    return _json_schema_to_genai(merged, depth=depth + 1)
     raw_type = schema.get("type")
     if isinstance(raw_type, list):
         raw_type = next((item for item in raw_type if item != "null"), "string")
@@ -546,7 +559,7 @@ class McpLookupRouter:
                 ))
 
         if not declarations:
-            return {"ok": False, "error": "The requested lookup service is currently unavailable."}
+            return {"ok": False, "restricted": restricted, "error": "The requested lookup service is currently unavailable."}
 
         # Run bounded read-only tool-calling loop on Flash-Lite or Helium.
         client = self._get_genai().aio
@@ -653,12 +666,12 @@ class McpLookupRouter:
                 answer_text = printable_text(getattr(response, "text", "") or "", MAX_ANSWER_CHARS)
         except Exception as exc:
             log.warning("Tier-2 MCP worker failed (%s).", type(exc).__name__)
-            return {"ok": False, "error": "Lookup failed; please try again."}
+            return {"ok": False, "restricted": restricted, "error": "Lookup failed; please try again."}
         finally:
             await asyncio.to_thread(self._record_usage, tracker)
 
         if not answer_text:
-            return {"ok": False, "error": "No answer was returned by the lookup service."}
+            return {"ok": False, "restricted": restricted, "error": "No answer was returned by the lookup service."}
 
         if reason := stop_reason():
             return {"ok": False, "error": reason}
@@ -670,7 +683,7 @@ class McpLookupRouter:
                 return {"ok": False, "error": reason}
             if blocked:
                 log.warning("Blocked suspected prompt injection from MCP lookup (prob=%.2f).", inj_prob)
-                return {"ok": False, "error": "External lookup output was blocked by the safety filter."}
+                return {"ok": False, "restricted": restricted, "error": "External lookup output was blocked by the safety filter."}
 
         elapsed_ms = (time.perf_counter() - started) * 1000
         if telemetry is not None and telemetry.enabled:
