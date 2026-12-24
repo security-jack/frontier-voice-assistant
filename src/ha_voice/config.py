@@ -59,6 +59,10 @@ class Settings(BaseSettings):
     ha_alarm_entity: str = Field(default="alarm_control_panel.home_alarm", pattern=r"^[a-z0-9_]+\.[a-z0-9_]+$")
     house_config_path: Path = Path("data/house_config.json")
     reminders_path: Path = Path("data/reminders.json")
+    mcp_servers_path: Path = Path("data/mcp_servers.json")
+    mcp_decision_model: str = "gemini-decision-2"
+    mcp_fast_model: str = "gemini-3.5-flash-lite"
+    mcp_deep_model: str = "gemini-4-helium"
     timer_chime_path: Path | None = None
     alarm_guard_enabled: bool = True
     alarm_stale_seconds: float = Field(default=30.0, gt=0, allow_inf_nan=False)
@@ -156,6 +160,8 @@ class Settings(BaseSettings):
             raise ValueError("House config path cannot collide with debug logs or Google credential files.")
         if self.esphome_satellites_path.resolve() in debug_targets:
             raise ValueError("Debug log path cannot collide with the ESPHome satellite configuration.")
+        if self.mcp_servers_path.resolve() in debug_targets | protected:
+            raise ValueError("MCP server config path cannot collide with debug logs or Google credential files.")
         tls_paths = (
             self.satellites_path, self.hub_tls_key_path, self.hub_tls_cert_path,
             self.hub_ca_cert_path, self.hub_ca_cert_path.with_suffix(".key"), self.satellite_ca_cert_path,
@@ -166,8 +172,8 @@ class Settings(BaseSettings):
         if debug_targets & {(self.ota_private_key_dir / "ota_signing.key").resolve(), self.ota_public_key_path.resolve()}:
             raise ValueError("Debug log path cannot collide with OTA signing files.")
         reminder_conflicts = (
-            *tls_paths, self.house_config_path, self.esphome_satellites_path, self.voiceprints_path,
-            self.usage_ledger_path, self.voice_id_model_path,
+            *tls_paths, self.house_config_path, self.esphome_satellites_path, self.mcp_servers_path,
+            self.voiceprints_path, self.usage_ledger_path, self.voice_id_model_path,
             self.ota_private_key_dir / "ota_signing.key", self.ota_public_key_path,
         )
         if self.reminders_path.resolve() in debug_targets | protected | {p.resolve() for p in reminder_conflicts}:

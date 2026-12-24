@@ -24,6 +24,8 @@ from .esphome_bridge import EsphomeAudioBridge, EsphomeSatelliteManager, load_es
 from .google_client import GoogleWorkspaceClient
 from .ha_client import HomeAssistantClient
 from .live_client import LiveClient
+from .mcp_bridge import McpHttpClient, load_mcp_servers
+from .mcp_router import McpLookupRouter
 from .ota import OtaError, load_hub_ota_release, open_ota_file, parse_version
 from .policy import normalize_room
 from .reminders import ReminderInfo, ReminderManager
@@ -197,6 +199,7 @@ class VoiceHubServer:
         self.alarm_guard = AlarmGuard(settings, on_alarm_armed=self._on_alarm_armed, telemetry=telemetry)
         self.ha: HomeAssistantClient
         self.google: GoogleWorkspaceClient
+        self.mcp_router: McpLookupRouter | None = None
         self.voice_verifier: ParallelVoiceVerifier | None = None
         self.timers = TimerManager(on_expire=self._on_timer_expired, known_rooms=self._known_rooms)
         self.reminders = ReminderManager(
@@ -318,6 +321,11 @@ class VoiceHubServer:
             stack.push_async_callback(self._stop_registry_refresh, refresh)
             self.ha = await stack.enter_async_context(HomeAssistantClient(self.settings))
             self.google = await stack.enter_async_context(GoogleWorkspaceClient(self.settings))
+            mcp_servers = load_mcp_servers(self.settings.mcp_servers_path)
+            if mcp_servers:
+                mcp_client = await stack.enter_async_context(McpHttpClient(mcp_servers))
+                self.mcp_router = McpLookupRouter(self.settings, mcp_client)
+                log.info("Configured %d local MCP server(s).", len(mcp_servers))
             if self.settings.voice_id_required:
                 try:
                     self.voice_verifier = await create_verifier(self.settings)
@@ -763,6 +771,7 @@ class VoiceHubServer:
                 self.settings.model_copy(update={"default_room": satellite.room}), self.ha, google=self.google,
                 alarm_guard=self.alarm_guard, voice_verifier=self.voice_verifier, telemetry=self.telemetry,
                 manage_alarm_callback=False, timers=self.timers, reminders=self.reminders,
+                mcp_router=self.mcp_router,
             )
             ignore_before = time.monotonic() + (
                 0.15 if isinstance(satellite, _Satellite) and self.settings.wake_chime_enabled else 0.0

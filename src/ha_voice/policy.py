@@ -10,6 +10,9 @@ OFFICE_ROOMS = frozenset({"office"})
 OFFICE_ONLY_TOOLS = frozenset({"gmail_search", "gmail_read_message", "gmail_create_draft", "calendar_list_events"})
 TIMER_ACTION_TOOLS = frozenset({"timer_set", "timer_cancel"})
 REMINDER_ACTION_TOOLS = frozenset({"reminder_set", "reminder_cancel"})
+ANYLIST_READ_TOOLS = frozenset({"anylist_read"})
+ANYLIST_WRITE_TOOLS = frozenset({"anylist_add_item"})
+MCP_LOOKUP_TOOLS = frozenset({"mcp_lookup"})
 BASE_TOOLS = frozenset({
     "ha_control_entity", "ha_get_state", "ha_list_home_summary", "ha_get_camera_snapshot", "end_session",
     "timer_list", "reminder_list",
@@ -27,9 +30,20 @@ def normalize_room(room: str, *, known_rooms: Collection[str] = KNOWN_ROOMS) -> 
     return room
 
 
-def tools_for_room(room: str, *, house: HouseConfig | None = None) -> frozenset[str]:
+def tools_for_room(
+    room: str,
+    *,
+    house: HouseConfig | None = None,
+    include_anylist: bool = False,
+    include_mcp_lookup: bool = False,
+) -> frozenset[str]:
     normalized = normalize_room(room, known_rooms=house.rooms if house is not None else KNOWN_ROOMS)
-    return BASE_TOOLS | OFFICE_ONLY_TOOLS if normalized in OFFICE_ROOMS else BASE_TOOLS
+    tools = BASE_TOOLS | OFFICE_ONLY_TOOLS if normalized in OFFICE_ROOMS else BASE_TOOLS
+    if include_anylist:
+        tools = tools | ANYLIST_READ_TOOLS | ANYLIST_WRITE_TOOLS
+    if include_mcp_lookup:
+        tools = tools | MCP_LOOKUP_TOOLS
+    return tools
 
 
 def resolve_speaker_role(speaker: str | None, speaker_roles: Mapping[str, str]) -> str:
@@ -54,9 +68,13 @@ class PolicyDecision:
 def authorize_action(
     tool_name: str, *, room: str, speaker: str | None, tier: str,
     speaker_roles: Mapping[str, str], entity_id: str | None = None, house: HouseConfig = DEFAULT_HOUSE,
+    include_anylist: bool = False, include_mcp_lookup: bool = False,
 ) -> PolicyDecision:
     room = normalize_room(room, known_rooms=house.rooms)
-    if tool_name not in tools_for_room(room, house=house):
+    allowed_tools = tools_for_room(
+        room, house=house, include_anylist=include_anylist, include_mcp_lookup=include_mcp_lookup,
+    )
+    if tool_name not in allowed_tools:
         return PolicyDecision(False, f"Tool {tool_name} is not available in room {room}.")
     role = resolve_speaker_role(speaker, speaker_roles)
     if tool_name in OFFICE_ONLY_TOOLS:
@@ -72,6 +90,10 @@ def authorize_action(
     if tool_name in REMINDER_ACTION_TOOLS:
         if role not in {"admin", "household"} or tier not in {"high", "grace"}:
             return PolicyDecision(False, "Changing reminders requires a verified household speaker.")
+        return PolicyDecision(True, "")
+    if tool_name in ANYLIST_WRITE_TOOLS:
+        if role not in {"admin", "household"} or tier not in {"high", "grace"}:
+            return PolicyDecision(False, "Updating AnyList requires a verified household speaker.")
         return PolicyDecision(True, "")
     if tool_name == "ha_control_entity":
         fireplace = entity_id in house.fireplace_entities

@@ -17,6 +17,8 @@ from .google_client import GoogleAuthError, GoogleWorkspaceClient, authorize_goo
 from .ha_client import HomeAssistantClient
 from .hub_server import VoiceHubServer
 from .live_client import LiveClient, list_live_models
+from .mcp_bridge import McpHttpClient, load_mcp_servers
+from .mcp_router import McpLookupRouter
 from .ota import OtaError, OtaSlotManager, build_ota_release, init_ota_keys
 from .policy import UnknownRoomError, normalize_room
 from .reminders import ReminderManager
@@ -177,9 +179,29 @@ async def _run(args: argparse.Namespace, settings: Settings) -> int:
             print(f"Connected Google accounts: {', '.join(accounts)}")
             print(f"Upcoming Calendar events: {len(result['events'])}")
         return 0
+    if args.test_mcp:
+        servers = load_mcp_servers(settings.mcp_servers_path)
+        if not servers:
+            print(f"No MCP servers configured in {settings.mcp_servers_path}.")
+            return 1
+        failed = 0
+        async with McpHttpClient(servers) as mcp_client:
+            for name, cfg in servers.items():
+                try:
+                    tools = await mcp_client.list_tools(name, include_writes=True)
+                    print(f"OK   {name:18s} ({cfg.category:8s} / {cfg.access:9s}): {len(tools)} tool(s)")
+                except Exception as exc:
+                    failed += 1
+                    print(f"FAIL {name:18s} ({cfg.category:8s} / {cfg.access:9s}): {type(exc).__name__}")
+        return 0 if failed == 0 else 1
     async with AsyncExitStack() as stack:
         ha = await stack.enter_async_context(HomeAssistantClient(settings))
         google = await stack.enter_async_context(GoogleWorkspaceClient(settings))
+        mcp_servers = load_mcp_servers(settings.mcp_servers_path)
+        mcp_router: McpLookupRouter | None = None
+        if mcp_servers:
+            mcp_client = await stack.enter_async_context(McpHttpClient(mcp_servers))
+            mcp_router = McpLookupRouter(settings, mcp_client)
         guard = AlarmGuard(settings, telemetry=telemetry) if settings.alarm_guard_required else None
         timers = TimerManager(on_expire=lambda timer: live.play_timer_alert(timer), known_rooms=settings.house_config.rooms)
         reminders = ReminderManager(
@@ -187,7 +209,8 @@ async def _run(args: argparse.Namespace, settings: Settings) -> int:
             known_rooms=settings.house_config.rooms, timezone_name=settings.house_config.timezone,
         )
         live = LiveClient(
-            settings, ha, google=google, alarm_guard=guard, telemetry=telemetry, timers=timers, reminders=reminders,
+            settings, ha, google=google, alarm_guard=guard, telemetry=telemetry,
+            timers=timers, reminders=reminders, mcp_router=mcp_router,
         )
         stack.push_async_callback(timers.aclose)
         stack.push_async_callback(reminders.aclose)
@@ -289,6 +312,7 @@ def main() -> int:
     actions.add_argument("--auth-google", nargs="?", const="default", metavar="LABEL",
                          help="Authorise a Gmail/Calendar account (e.g. --auth-google personal).")
     actions.add_argument("--test-google", action="store_true", help="Check connected Google accounts and upcoming calendar count.")
+    actions.add_argument("--test-mcp", action="store_true", help="Verify configured local MCP sidecar endpoints and list tools.")
     actions.add_argument("--enroll", metavar="NAME", help="Record four samples on the selected Jabra mic.")
     actions.add_argument("--test-voice-id", action="store_true")
     actions.add_argument("--test-alarm", action="store_true")

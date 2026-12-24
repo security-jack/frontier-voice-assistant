@@ -252,6 +252,16 @@ of up to three seconds (otherwise a built-in chime is synthesized).
 For an allowlisted Sonos media player, ask to play a favourite by its exact
 name. The assistant can check Home Assistant's `source_list` first.
 
+### Local MCP sidecars (Fast-Path AnyList + Tier-2 `mcp_lookup`)
+
+Optionally copy `mcp_servers.example.json` to the gitignored `data/mcp_servers.json` to connect
+local HTTP JSON-RPC MCP sidecars over a private Docker network (see `deploy/mcp-bridge/README.md`).
+When configured:
+
+- **Fast Path:** `anylist_read` and `anylist_add_item` talk directly to the local `anylist` MCP with no extra LLM hop (writes require a verified household speaker).
+- **Tier 2 (`mcp_lookup`):** `gemini-decision-2` selects the 1–3 relevant MCP servers and picks `gemini-3.5-flash-lite` (quick lookups) or `gemini-4-helium` (multi-step synthesis), enforces server `access` (`public`, `household`, or whole-house `admin` + high-confidence Voice ID for `pi_health`), screens untrusted external outputs for prompt injection, and records all Tier-2 usage into `usage_ledger.json`.
+- High-risk financial trading servers (`trading212`) are rejected by configuration validation. Verify configured servers with `uv run ha-voice --test-mcp`.
+
 For Docker on the Pi 5, make `data/hub_state/` and `models/` writable by UID 1000,
 provision TLS and tokens on the host, and supply the existing
 configuration through the Compose environment file. Set `HUB_BIND_IP` in the

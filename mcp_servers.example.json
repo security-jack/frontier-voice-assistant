@@ -1,0 +1,79 @@
+{
+  "servers": [
+    {
+      "name": "anylist",
+      "url": "http://mcp-anylist:8090/mcp",
+      "category": "lists",
+      "description": "AnyList grocery and shopping lists",
+      "access": "public",
+      "read_tools": ["get_list_items", "get_list", "read_list", "list_items", "get_shopping_list", "get_lists"],
+      "write_tools": ["add_item", "add_list_item", "add_to_list", "delete_item", "remove_item", "check_item"],
+      "denied_tools": ["delete_list", "clear_list"],
+      "untrusted_external": false
+    },
+    {
+      "name": "pi_health",
+      "url": "http://mcp-pi-health:8090/mcp",
+      "category": "pi",
+      "description": "Host system health, CPU, temperature, disk, memory, and container status",
+      "access": "admin",
+      "untrusted_external": false
+    },
+    {
+      "name": "hotukdeals",
+      "url": "http://mcp-hotukdeals:8090/mcp",
+      "category": "deals",
+      "description": "UK shopping deals, discounts, and vouchers",
+      "access": "public",
+      "untrusted_external": true
+    },
+    {
+      "name": "yahoo_finance",
+      "url": "http://mcp-yahoo-finance:8090/mcp",
+      "category": "finance",
+      "description": "Stock quotes, market data, indices, and company news",
+      "access": "public",
+      "untrusted_external": true
+    },
+    {
+      "name": "rightmove",
+      "url": "http://mcp-rightmove:8090/mcp",
+      "category": "property",
+      "description": "UK property listings and asking prices",
+      "access": "public",
+      "untrusted_external": true
+    },
+    {
+      "name": "propertytrack",
+      "url": "http://mcp-propertytrack:8090/mcp",
+      "category": "property",
+      "description": "Property listing price history and price reductions",
+      "access": "public",
+      "untrusted_external": true
+    },
+    {
+      "name": "land_registry",
+      "url": "http://mcp-land-registry:8090/mcp",
+      "category": "property",
+      "description": "UK Land Registry completed sold house prices and area comps",
+      "access": "public",
+      "untrusted_external": true
+    },
+    {
+      "name": "uk_schools",
+      "url": "http://mcp-uk-schools:8090/mcp",
+      "category": "property",
+      "description": "UK school lookups and Ofsted ratings",
+      "access": "public",
+      "untrusted_external": true
+    },
+    {
+      "name": "property_context",
+      "url": "http://mcp-property-context:8090/mcp",
+      "category": "property",
+      "description": "Neighbourhood, flood, transport, and local property context",
+      "access": "public",
+      "untrusted_external": true
+    }
+  ]
+}

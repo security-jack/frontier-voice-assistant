@@ -38,7 +38,29 @@ class Pricing:
 
 
 DEFAULT_PRICING = Pricing()
-MODEL_PRICING = dict.fromkeys(("gemini-live-1", "gemini-4-live", "gemini-3.8-live"), DEFAULT_PRICING)
+_FLASH_LITE_PRICING = Pricing(
+    audio_input=Decimal("0.30"), audio_cached=Decimal("0.03"), audio_output=Decimal("2.50"),
+    text_input=Decimal("0.30"), text_cached=Decimal("0.03"), text_output=Decimal("2.50"),
+    visual_input=Decimal("0.30"), visual_cached=Decimal("0.03"),
+)
+_HELIUM_PRICING = Pricing(
+    audio_input=Decimal("1.50"), audio_cached=Decimal("0.075"), audio_output=Decimal("7.50"),
+    text_input=Decimal("1.50"), text_cached=Decimal("0.075"), text_output=Decimal("7.50"),
+    visual_input=Decimal("1.50"), visual_cached=Decimal("0.075"),
+)
+_DECISION_PRICING = Pricing(
+    audio_input=Decimal("0.10"), audio_cached=Decimal("0.10"), audio_output=Decimal("0"),
+    text_input=Decimal("0.10"), text_cached=Decimal("0.10"), text_output=Decimal("0"),
+    visual_input=Decimal("0.10"), visual_cached=Decimal("0.10"),
+)
+MODEL_PRICING: dict[str, Pricing] = {
+    **dict.fromkeys(("gemini-live-1", "gemini-4-live", "gemini-3.8-live"), DEFAULT_PRICING),
+    "gemini-3.5-flash-lite": _FLASH_LITE_PRICING,
+    "gemini-4-helium": _HELIUM_PRICING,
+    "gemini-helium": _HELIUM_PRICING,
+    "gemini-decision-2": _DECISION_PRICING,
+    "gemini-decision-1": _DECISION_PRICING,
+}
 
 
 def _counts() -> dict[Modality, int]:
@@ -91,8 +113,9 @@ class SessionUsageRecord(BaseModel):
 
 
 class SessionUsageTracker:
-    def __init__(self, model: str, usd_to_gbp: float = 0.79):
+    def __init__(self, model: str, usd_to_gbp: float = 0.79, *, default_modality: Modality = "audio"):
         self.model = model
+        self._default_modality: Modality = default_modality
         self._pricing = MODEL_PRICING.get(model.rsplit("/", 1)[-1].casefold(), DEFAULT_PRICING)
         self._exchange = Decimal(str(usd_to_gbp))
         self.started_at = datetime.now(UTC)
@@ -111,11 +134,12 @@ class SessionUsageTracker:
     def record(self, usage_metadata: Any, *, telemetry: TelemetryRecorder | None = None) -> None:
         """Fold one usage event into constant-size, session-local counters."""
         data = usage_metadata
-        prompt = _details(_field(data, "prompt_tokens_details"), "audio")
-        cached_detail = _details(_field(data, "cache_tokens_details"), "audio")
+        default = self._default_modality
+        prompt = _details(_field(data, "prompt_tokens_details"), default)
+        cached_detail = _details(_field(data, "cache_tokens_details"), default)
         tools = _details(_field(data, "tool_use_prompt_tokens_details"), "text")
         response_details = _field(data, "response_tokens_details") or _field(data, "candidates_tokens_details")
-        output = _details(response_details, "audio")
+        output = _details(response_details, default)
         prompt_total = _count(_field(data, "prompt_token_count"))
         if not any(prompt.values()):
             # Preserve known cache modalities even when only the prompt total is supplied.
@@ -123,9 +147,9 @@ class SessionUsageTracker:
             for key in _MODALITIES:
                 prompt[key] = min(cached_detail[key], remaining)
                 remaining -= prompt[key]
-            prompt["audio"] += remaining
+            prompt[default] += remaining
         else:
-            _fill_missing(prompt, prompt_total, "audio")
+            _fill_missing(prompt, prompt_total, default)
         cached = {key: min(prompt[key], cached_detail[key]) for key in _MODALITIES}
         unattributed_cache = max(0, _count(_field(data, "cached_content_token_count")) - sum(cached_detail.values()))
         for key in _MODALITIES:
@@ -138,7 +162,7 @@ class SessionUsageTracker:
         response_total = _field(data, "response_token_count")
         if response_total is None:
             response_total = _field(data, "candidates_token_count")
-        _fill_missing(output, _count(response_total), "audio")
+        _fill_missing(output, _count(response_total), default)
         for key in _MODALITIES:
             self._inputs[key] += prompt[key] + tools[key]
             self._cached[key] += cached[key]
