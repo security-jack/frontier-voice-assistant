@@ -10,13 +10,18 @@ from unittest.mock import AsyncMock, Mock
 import httpx
 import pytest
 from google.genai import types
+from pydantic import ValidationError
 
 from ha_voice import hub_server
 from ha_voice.config import Settings
 from ha_voice.ha_client import HomeAssistantClient
 from ha_voice.hub_server import VoiceHubServer, _Satellite
 from ha_voice.mcp_bridge import McpServerConfig, McpToolInfo
-from ha_voice.mcp_router import McpLookupRouter
+from ha_voice.mcp_router import (
+    MAX_DIAG_WORKER_STEPS,
+    McpLookupRouter,
+    _HA_DIAG_SYSTEM_INSTRUCTION,
+)
 from ha_voice.news_feeds import (
     DEFAULT_NEWS_FEEDS,
     MAX_FEED_BYTES,
@@ -34,6 +39,7 @@ from ha_voice.satellite_protocol import (
 )
 from ha_voice.timers import TimerInfo
 from ha_voice.usage import MODEL_PRICING, UsageLedger
+from ha_voice.voice_id import VoiceVerdict
 
 ROLES = {"alex": "admin", "sam": "household"}
 DECISION_MODEL = "gemini-decision-2"
@@ -518,6 +524,7 @@ class _FakeMcpClient:
         self.call_calls: list[dict] = []
         self.call_guards = []
         self.call_hook = None
+        self.call_results: dict[tuple[str, str], object] = {}
 
     async def list_tools(self, server_name: str, *, include_writes: bool = True):
         self.list_calls.append({"server": server_name, "include_writes": include_writes})
@@ -541,6 +548,9 @@ class _FakeMcpClient:
         self.call_calls.append(record)
         if self.call_hook is not None:
             self.call_hook(self, server_name, tool_name, record["arguments"], allow_write)
+        override = self.call_results.get((server_name, tool_name))
+        if override is not None:
+            return override
         return {
             "ok": True,
             "server": server_name,
@@ -1407,3 +1417,355 @@ async def test_alarm_arming_while_waiting_queues_nothing_and_reminder_notifies(
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
         await _close_hub(hub)
+
+
+# ---------------------------------------------------------------------------
+# homeassistant_diag (category="ha_diag") tier
+# ---------------------------------------------------------------------------
+
+
+_DIAG_READ_TOOLS = (
+    "ha_overview", "ha_get_states", "ha_search_entities", "ha_get_history",
+    "ha_get_logbook", "ha_get_registry", "ha_get_automation_traces",
+    "ha_get_automation_trace", "ha_get_automation_config", "ha_get_logs",
+)
+_DIAG_DENIED_TOOLS = (
+    "ha_get_config", "ha_list_dashboards", "ha_get_dashboard",
+    "ha_get_services", "ha_get_script_config",
+)
+
+
+def _diag_config(*, access: str = "admin", untrusted_external: bool = True) -> McpServerConfig:
+    return _server_config(
+        "homeassistant_diag", "ha_diag", access=access,
+        read_tools=_DIAG_READ_TOOLS, denied_tools=_DIAG_DENIED_TOOLS,
+        untrusted_external=untrusted_external,
+    )
+
+
+@pytest.mark.parametrize(("name", "category"), [
+    ("diag_server", "ha_diag"),
+    ("homeassistant_diag", "ha"),
+    ("homeassistant_diag", "ha_diag"),
+])
+@pytest.mark.parametrize("access", ["public", "household"])
+def test_mcp_server_config_requires_admin_for_ha_diag(name, category, access):
+    with pytest.raises(
+        ValidationError,
+        match="Home Assistant diagnostics MCP servers require admin access.",
+    ):
+        McpServerConfig(
+            name=name,
+            url="http://mcp-diag.example.test:8090/mcp",
+            category=category,
+            description="Synthetic Home Assistant diagnostics server",
+            access=access,
+        )
+
+
+@pytest.mark.parametrize(("name", "category"), [
+    ("diag_server", "ha_diag"),
+    ("homeassistant_diag", "ha"),
+    ("homeassistant_diag", "ha_diag"),
+])
+def test_mcp_server_config_accepts_admin_ha_diag(name, category):
+    config = McpServerConfig(
+        name=name,
+        url="http://mcp-diag.example.test:8090/mcp",
+        category=category,
+        description="Synthetic Home Assistant diagnostics server",
+        access="admin",
+    )
+    assert config.access == "admin"
+
+
+async def test_route_query_always_escalates_ha_diag_to_deep_model(tmp_path):
+    servers = {"homeassistant_diag": _diag_config()}
+    router, _mcp, genai, settings, _keys = _setup_router(
+        tmp_path, servers,
+        decisions_responses=[_route_answers("ha_diag", 0.10)],
+    )
+    decision = await router.route_query("Why did the synthetic heater not turn on?")
+    assert decision.category == "ha_diag"
+    assert decision.servers == ("homeassistant_diag",)
+    assert decision.deep_score == pytest.approx(0.10)
+    assert decision.needs_deep is True
+    assert decision.model == DEEP_MODEL == "gemini-4-helium"
+    assert settings.mcp_deep_model == DEEP_MODEL
+    assert genai.decisions.calls[0]["model"] == DECISION_MODEL
+
+
+async def _run_diag_lookup(
+    tmp_path, *, verdict, room: str = "living_room", answer: str = "Root cause found.",
+):
+    servers = {"homeassistant_diag": _diag_config()}
+    tools = {"homeassistant_diag": (_tool("homeassistant_diag", "ha_get_history"),)}
+    router, mcp_client, genai, settings, keys = _setup_router(
+        tmp_path, servers, tools=tools,
+        decisions_responses=[
+            _route_answers("ha_diag", 0.10),
+            {"is_injection": {"noul": 0.0}},
+        ],
+        model_responses=[_gen_response(text=answer)],
+        voice_id_enabled=True,
+    )
+    verify = AsyncMock(return_value=verdict)
+    result = await router.lookup(
+        "Why did the synthetic heater not turn on?", room=room,
+        alarm_allows=lambda: True, verify_speaker=verify, speaker_roles=ROLES,
+    )
+    return result, mcp_client, genai, settings, keys, verify
+
+
+@pytest.mark.parametrize("room", ["living_room", "kitchen"])
+async def test_lookup_homeassistant_diag_allows_admin_high_from_any_room(tmp_path, room):
+    result, mcp_client, genai, _settings_obj, _keys, verify = await _run_diag_lookup(
+        tmp_path, verdict=VoiceVerdict(
+            True, "Alex", 0.9, 5.0, "matched", tier="high",
+        ), room=room,
+    )
+    assert result == {
+        "ok": True,
+        "restricted": True,
+        "untrusted_data": True,
+        "answer": "Root cause found.",
+        "sources": ["homeassistant_diag"],
+        "model": DEEP_MODEL,
+    }
+    verify.assert_awaited_once_with(True)
+    assert mcp_client.list_calls == [{
+        "server": "homeassistant_diag", "include_writes": False,
+    }]
+    assert genai.models.calls[0]["model"] == DEEP_MODEL
+    assert len(genai.decisions.calls) == 2  # route + final-answer screen
+
+
+@pytest.mark.parametrize(("verdict", "expected_error"), [
+    (
+        VoiceVerdict(False, "Alex", 0.2, 5.0, "no_match", tier="none"),
+        "Voice not verified for this lookup.",
+    ),
+    (
+        None,
+        "Voice not verified for this lookup.",
+    ),
+    (
+        VoiceVerdict(True, "Sam", 0.9, 5.0, "matched", tier="high"),
+        "Only an authorised admin with high-confidence voice can access this.",
+    ),
+    (
+        VoiceVerdict(True, "Alex", 0.4, 5.0, "grace_matched", tier="grace"),
+        "Only an authorised admin with high-confidence voice can access this.",
+    ),
+])
+async def test_lookup_homeassistant_diag_requires_admin_and_high_tier(
+    tmp_path, verdict, expected_error,
+):
+    result, mcp_client, genai, _settings_obj, _keys, verify = await _run_diag_lookup(
+        tmp_path, verdict=verdict,
+    )
+    assert result["ok"] is False
+    assert result["error"].startswith(expected_error)
+    verify.assert_awaited_once_with(True)
+    assert mcp_client.list_calls == []
+    assert mcp_client.call_calls == []
+    assert genai.models.calls == []
+
+
+async def test_homeassistant_diag_worker_uses_diag_instruction_six_steps_and_diag_tools(
+    tmp_path,
+):
+    sequence = [
+        ("ha_get_automation_config", {"entity_id": "automation.synthetic_heater"}),
+        ("ha_get_automation_traces", {"entity_id": "automation.synthetic_heater"}),
+        ("ha_get_automation_trace", {"trace_id": "synthetic-trace-1"}),
+        ("ha_get_logs", {"limit": 20}),
+        ("ha_get_history", {"entity_id": "light.living_room"}),
+    ]
+    raw_canaries = {tool: f"RAW_DIAG_OUTPUT_{tool}_CANARY" for tool, _args in sequence}
+    final_answer = "The synthetic heater automation was paused."
+    servers = {"homeassistant_diag": _diag_config()}
+    tools = {
+        "homeassistant_diag": tuple(
+            _tool("homeassistant_diag", name)
+            for name in (
+                *_DIAG_READ_TOOLS, *_DIAG_DENIED_TOOLS,
+                "ha_unlisted_tool", "delete_automation",
+            )
+        ),
+    }
+    decisions_responses = [_route_answers("ha_diag", 0.10)] + [
+        {"is_injection": {"noul": 0.10}} for _ in range(6)
+    ]
+    model_responses = [
+        _gen_response(
+            calls=[_call(f"homeassistant_diag__{tool}", args)],
+            usage={"prompt_token_count": 1000, "candidates_token_count": 200},
+            model_content=types.Content(
+                role="model", parts=[types.Part(text=f"step {index}")],
+            ),
+        )
+        for index, (tool, args) in enumerate(sequence)
+    ] + [
+        _gen_response(
+            text=final_answer,
+            usage={"prompt_token_count": 500, "candidates_token_count": 100},
+        ),
+    ]
+    router, mcp_client, genai, settings, _keys = _setup_router(
+        tmp_path, servers, tools=tools,
+        decisions_responses=decisions_responses,
+        model_responses=model_responses,
+        voice_id_enabled=True,
+    )
+    for tool, _args in sequence:
+        mcp_client.call_results[("homeassistant_diag", tool)] = {
+            "ok": True,
+            "server": "homeassistant_diag",
+            "tool": tool,
+            "untrusted_data": True,
+            "content": raw_canaries[tool],
+        }
+    verify = AsyncMock(return_value=VoiceVerdict(
+        True, "Alex", 0.9, 5.0, "matched", tier="high",
+    ))
+    assert MAX_DIAG_WORKER_STEPS == 6
+
+    result = await router.lookup(
+        "Why did the synthetic heater not turn on?", room="living_room",
+        alarm_allows=lambda: True, verify_speaker=verify, speaker_roles=ROLES,
+    )
+    assert result == {
+        "ok": True,
+        "restricted": True,
+        "untrusted_data": True,
+        "answer": final_answer,
+        "sources": ["homeassistant_diag"],
+        "model": DEEP_MODEL,
+    }
+    verify.assert_awaited_once_with(True)
+    assert len(mcp_client.call_calls) == 5 == len(sequence)
+    assert [
+        (call["server"], call["tool"], call["allow_write"]) for call in mcp_client.call_calls
+    ] == [("homeassistant_diag", tool, False) for tool, _args in sequence]
+    assert len(genai.models.calls) == 6  # Five tool steps + the final answer step.
+    assert genai.models.calls[0]["model"] == DEEP_MODEL
+    assert genai.models.calls[0]["config"].system_instruction == _HA_DIAG_SYSTEM_INSTRUCTION
+    assert genai.models.calls[-1]["config"].system_instruction == _HA_DIAG_SYSTEM_INSTRUCTION
+    declarations = genai.models.calls[0]["config"].tools[0].function_declarations
+    declared = {decl.name for decl in declarations}
+    for permitted in (
+        "ha_get_automation_traces", "ha_get_automation_trace",
+        "ha_get_automation_config", "ha_get_logs",
+    ):
+        assert f"homeassistant_diag__{permitted}" in declared
+    for denied in _DIAG_DENIED_TOOLS:
+        assert f"homeassistant_diag__{denied}" not in declared
+    assert "homeassistant_diag__ha_unlisted_tool" not in declared
+    assert "homeassistant_diag__delete_automation" not in declared
+
+    assert len(genai.decisions.calls) == 7  # Route + 5 raw screens + final answer screen.
+    assert genai.decisions.calls[0]["model"] == DECISION_MODEL
+    raw_inputs = [call["input"] for call in genai.decisions.calls[1:6]]
+    assert raw_inputs == [raw_canaries[tool] for tool, _args in sequence]
+    assert all("is_injection" in call["questions"] for call in genai.decisions.calls[1:])
+    assert genai.decisions.calls[6]["input"] == final_answer
+    by_model, _records = _ledger_by_model(settings)
+    assert DEEP_MODEL in by_model and DECISION_MODEL in by_model
+
+
+@pytest.mark.parametrize("raw_screen_response", [
+    {"is_injection": {"noul": 0.75}},
+    RuntimeError("raw diagnostic screen failure"),
+])
+async def test_homeassistant_diag_blocks_raw_tool_output_before_model(
+    tmp_path, raw_screen_response,
+):
+    raw_canary = "RAW_DIAG_TOOL_CANARY_BLOCKED"
+    servers = {"homeassistant_diag": _diag_config()}
+    tools = {"homeassistant_diag": (_tool("homeassistant_diag", "ha_get_logs"),)}
+    router, mcp_client, genai, _settings_obj, _keys = _setup_router(
+        tmp_path, servers, tools=tools,
+        decisions_responses=[
+            _route_answers("ha_diag", 0.10),
+            raw_screen_response,
+            {"is_injection": {"noul": 0.0}},
+        ],
+        model_responses=[
+            _gen_response(calls=[_call("homeassistant_diag__ha_get_logs")]),
+            _gen_response(text="Diagnostic summary."),
+        ],
+        voice_id_enabled=True,
+    )
+    mcp_client.call_results[("homeassistant_diag", "ha_get_logs")] = {
+        "ok": True,
+        "server": "homeassistant_diag",
+        "tool": "ha_get_logs",
+        "untrusted_data": True,
+        "content": raw_canary,
+    }
+    verify = AsyncMock(return_value=VoiceVerdict(
+        True, "Alex", 0.9, 5.0, "matched", tier="high",
+    ))
+    result = await router.lookup(
+        "Why did the synthetic heater not turn on?", room="living_room",
+        alarm_allows=lambda: True, verify_speaker=verify, speaker_roles=ROLES,
+    )
+    assert result["ok"] is True
+    assert result["answer"] == "Diagnostic summary."
+    assert raw_canary not in repr(genai.models.calls[1]["contents"])
+    parts = genai.models.calls[1]["contents"][-1].parts
+    assert parts[0].function_response.name == "homeassistant_diag__ha_get_logs"
+    assert parts[0].function_response.response == {
+        "ok": False,
+        "error": "External tool output was blocked by the safety filter.",
+    }
+    assert genai.decisions.calls[1]["input"] == raw_canary
+    assert genai.decisions.calls[2]["input"] == "Diagnostic summary."
+
+
+@pytest.mark.parametrize("final_screen_response", [
+    {"is_injection": {"noul": 0.70}},
+    RuntimeError("final diagnostic screen failure"),
+])
+async def test_homeassistant_diag_blocks_final_answer_and_screen_errors(
+    tmp_path, final_screen_response,
+):
+    final_canary = "FINAL_DIAG_ANSWER_CANARY_NEVER_RETURNED"
+    servers = {"homeassistant_diag": _diag_config()}
+    tools = {"homeassistant_diag": (_tool("homeassistant_diag", "ha_get_logs"),)}
+    router, mcp_client, genai, _settings_obj, _keys = _setup_router(
+        tmp_path, servers, tools=tools,
+        decisions_responses=[
+            _route_answers("ha_diag", 0.10),
+            {"is_injection": {"noul": 0.10}},
+            final_screen_response,
+        ],
+        model_responses=[
+            _gen_response(calls=[_call("homeassistant_diag__ha_get_logs")]),
+            _gen_response(text=final_canary),
+        ],
+        voice_id_enabled=True,
+    )
+    mcp_client.call_results[("homeassistant_diag", "ha_get_logs")] = {
+        "ok": True,
+        "server": "homeassistant_diag",
+        "tool": "ha_get_logs",
+        "untrusted_data": True,
+        "content": "Safe raw log output",
+    }
+    verify = AsyncMock(return_value=VoiceVerdict(
+        True, "Alex", 0.9, 5.0, "matched", tier="high",
+    ))
+    result = await router.lookup(
+        "Why did the synthetic heater not turn on?", room="living_room",
+        alarm_allows=lambda: True, verify_speaker=verify, speaker_roles=ROLES,
+    )
+    assert result == {
+        "ok": False,
+        "restricted": True,
+        "error": "External lookup output was blocked by the safety filter.",
+    }
+    assert final_canary not in repr(result)
+    assert genai.decisions.calls[1]["input"] == "Safe raw log output"
+    assert genai.decisions.calls[2]["input"] == final_canary

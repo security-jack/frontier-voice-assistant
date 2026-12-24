@@ -19,7 +19,7 @@ from .reminders import printable_text
 
 log = logging.getLogger(__name__)
 
-McpCategory = Literal["pi", "ha", "lists", "deals", "finance", "property"]
+McpCategory = Literal["pi", "ha", "ha_diag", "lists", "deals", "finance", "property"]
 McpAccess = Literal["public", "household", "admin"]
 
 BLOCKED_MCP_SERVERS = frozenset({"trading212"})
@@ -107,6 +107,8 @@ class McpServerConfig(BaseModel):
     def require_admin_for_host_tools(self) -> McpServerConfig:
         if (self.category == "pi" or self.name == "pi_health") and self.access != "admin":
             raise ValueError("Host health MCP servers require admin access.")
+        if (self.category == "ha_diag" or self.name == "homeassistant_diag") and self.access != "admin":
+            raise ValueError("Home Assistant diagnostics MCP servers require admin access.")
         return self
 
     def permits_read(self, tool: str) -> bool:

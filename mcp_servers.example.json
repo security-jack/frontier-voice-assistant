@@ -24,10 +24,20 @@
       "name": "homeassistant_ro",
       "url": "http://mcp-homeassistant-ro:8090/mcp",
       "category": "ha",
-      "description": "Home Assistant entity history, logbook, sensor trends, device and area registry, and entity search",
+      "description": "Home Assistant simple entity status, recent history, logbook, and device or area lookups",
       "access": "public",
       "read_tools": ["ha_overview", "ha_get_states", "ha_search_entities", "ha_get_history", "ha_get_logbook", "ha_get_registry"],
       "denied_tools": ["ha_get_logs", "ha_get_automation_config", "ha_get_script_config", "ha_get_automation_traces", "ha_get_automation_trace", "ha_get_config", "ha_list_dashboards", "ha_get_dashboard", "ha_get_services"],
+      "untrusted_external": true
+    },
+    {
+      "name": "homeassistant_diag",
+      "url": "http://mcp-homeassistant-ro:8090/mcp",
+      "category": "ha_diag",
+      "description": "Home Assistant root-cause troubleshooting: why a device or automation failed or did not trigger, traces, configs, and error logs",
+      "access": "admin",
+      "read_tools": ["ha_overview", "ha_get_states", "ha_search_entities", "ha_get_history", "ha_get_logbook", "ha_get_registry", "ha_get_automation_traces", "ha_get_automation_trace", "ha_get_automation_config", "ha_get_logs"],
+      "denied_tools": ["ha_get_config", "ha_list_dashboards", "ha_get_dashboard", "ha_get_services", "ha_get_script_config"],
       "untrusted_external": true
     },
     {

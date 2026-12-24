@@ -103,12 +103,12 @@ def _server_config(
     )
 
 
-def test_valid_example_mcp_config_loads_all_ten_servers():
+def test_valid_example_mcp_config_loads_all_eleven_servers():
     path = Path(__file__).resolve().parents[1] / "mcp_servers.example.json"
     servers = load_mcp_servers(path)
-    assert len(servers) == 10
+    assert len(servers) == 11
     assert set(servers) == {
-        "homeassistant_ro", "anylist", "pi_health", "hotukdeals", "yahoo_finance",
+        "homeassistant_ro", "homeassistant_diag", "anylist", "pi_health", "hotukdeals", "yahoo_finance",
         "rightmove", "propertytrack", "land_registry", "uk_schools", "property_context",
     }
     assert servers["homeassistant_ro"].access == "public"
@@ -120,6 +120,12 @@ def test_valid_example_mcp_config_loads_all_ten_servers():
     }
     assert "ha_get_logs" in servers["homeassistant_ro"].denied_tools
     assert "ha_get_automation_config" in servers["homeassistant_ro"].denied_tools
+    assert servers["homeassistant_diag"].access == "admin"
+    assert servers["homeassistant_diag"].category == "ha_diag"
+    assert servers["homeassistant_diag"].untrusted_external is True
+    assert {"ha_get_automation_traces", "ha_get_automation_trace", "ha_get_automation_config", "ha_get_logs"} <= set(
+        servers["homeassistant_diag"].read_tools
+    )
     assert servers["pi_health"].access == "admin"
     assert servers["pi_health"].category == "pi"
     assert servers["anylist"].untrusted_external is False
