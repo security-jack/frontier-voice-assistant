@@ -1,5 +1,8 @@
 import asyncio
+import logging
+import wave
 from collections.abc import Callable
+from pathlib import Path
 from time import monotonic
 from typing import Self
 
@@ -9,6 +12,8 @@ from pymicro_wakeword import MicroWakeWord, MicroWakeWordFeatures, Model
 from .audio import PLAY_RATE, AudioEngine
 from .telemetry import TelemetryRecorder, pcm_stats
 
+log = logging.getLogger(__name__)
+TIMER_CHIME_MAX_SECONDS = 3
 WAKE_MODELS = {
     "alexa": Model.ALEXA,
     "hey_jarvis": Model.HEY_JARVIS,
@@ -84,6 +89,26 @@ def make_wake_chime() -> bytes:
 
 def make_sleep_chime() -> bytes:
     return _chime((660, 440), 0.10, 0.12)
+
+
+def make_timer_chime(path: Path | None = None) -> bytes:
+    """Load an optional pre-rendered 24 kHz mono PCM16 WAV; otherwise stay silent."""
+    if path is None:
+        return b""
+    try:
+        with wave.open(str(path), "rb") as sound:
+            frames = sound.getnframes()
+            if (sound.getnchannels(), sound.getsampwidth(), sound.getframerate()) != (1, 2, PLAY_RATE):
+                raise ValueError("Invalid timer WAV format.")
+            if not 0 < frames <= TIMER_CHIME_MAX_SECONDS * PLAY_RATE:
+                raise ValueError("Invalid timer WAV duration.")
+            pcm = sound.readframes(frames)
+            if len(pcm) != frames * 2:
+                raise ValueError("Truncated timer WAV.")
+            return pcm
+    except (OSError, ValueError, EOFError, wave.Error):
+        log.warning("Timer chime unavailable; check the configured WAV format.")
+        return b""
 
 
 async def wait_for_wake_word(

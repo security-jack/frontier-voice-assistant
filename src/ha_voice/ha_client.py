@@ -31,6 +31,7 @@ _FIXTURES: dict[str, tuple[str, dict[str, Any]]] = {
 _SAFE_ATTRIBUTES = frozenset({
     "temperature", "temperature_unit", "current_temperature", "unit_of_measurement",
     "humidity", "brightness", "volume_level", "hvac_action", "message", "start_time", "end_time",
+    "media_title", "source_list",
 })
 _MALFORMED_STATE = "Malformed Home Assistant state response."
 _FIREPLACE_ALIASES = frozenset({"fireplace", "gas fireplace"})
@@ -84,6 +85,12 @@ def _service_payload(entity_id: str, action: str, params: dict[str, Any] | None)
         if params.keys() != {"item"} or not isinstance(item, str) or not 0 < len(item.strip()) <= 255:
             raise SafetyError("Only a nonempty item of up to 255 characters is accepted.")
         payload["item"] = item.strip()
+    elif action == "select_source":
+        source = params.get("source")
+        if (params.keys() != {"source"} or not isinstance(source, str)
+                or not 1 <= len(source) <= 120 or not source.isprintable() or not source.strip()):
+            raise SafetyError("Only a printable source name of 1 to 120 characters is accepted.")
+        payload["source"] = source
     elif action == "select_option":
         # The exact entity and option were checked by check_write_allowed.
         payload["option"] = params["option"]
@@ -175,11 +182,22 @@ class HomeAssistantClient:
                 return {"entity_id": entity_id, "error": _MALFORMED_STATE, "dry_run": False}
             state, attributes = state_value, attrs
         # Exclude camera access tokens, entity_picture URLs and arbitrary attributes.
-        safe_attributes = {
-            key: value for key, value in attributes.items()
-            if not entity_id.startswith("alarm_control_panel.")
-            and key in _SAFE_ATTRIBUTES and isinstance(value, (str, int, float, bool))
-        }
+        safe_attributes: dict[str, Any] = {}
+        if not entity_id.startswith("alarm_control_panel."):
+            for key in _SAFE_ATTRIBUTES & attributes.keys():
+                value = attributes[key]
+                if key == "source_list":
+                    if entity_id.startswith("media_player.") and isinstance(value, list):
+                        safe_attributes[key] = [
+                            source for source in value[:30]
+                            if isinstance(source, str) and 1 <= len(source) <= 100 and source.isprintable()
+                        ]
+                elif key == "media_title":
+                    if (entity_id.startswith("media_player.") and isinstance(value, str)
+                            and len(value) <= 120 and value.isprintable()):
+                        safe_attributes[key] = value
+                elif isinstance(value, (str, int, float, bool)):
+                    safe_attributes[key] = value
         return {"entity_id": entity_id, "state": state, "attributes": safe_attributes, "dry_run": self._dry_run}
 
     async def get_home_summary(self) -> dict[str, Any]:

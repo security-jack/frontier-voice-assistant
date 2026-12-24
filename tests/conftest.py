@@ -5,5 +5,8 @@ import pytest
 def isolate_house_config(tmp_path_factory):
     """A local installation must not affect tests or disclose its device inventory."""
     with pytest.MonkeyPatch.context() as monkeypatch:
-        monkeypatch.setenv("HOUSE_CONFIG_PATH", str(tmp_path_factory.mktemp("house_defaults") / "house_config.json"))
+        directory = tmp_path_factory.mktemp("house_defaults")
+        monkeypatch.setenv("HOUSE_CONFIG_PATH", str(directory / "house_config.json"))
+        monkeypatch.setenv("ESPHOME_SATELLITES_PATH", str(directory / "esphome_satellites.json"))
+        monkeypatch.delenv("TIMER_CHIME_PATH", raising=False)
         yield

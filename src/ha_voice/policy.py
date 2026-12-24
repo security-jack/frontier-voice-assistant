@@ -8,9 +8,11 @@ from .house_config import DEFAULT_HOUSE, HouseConfig
 KNOWN_ROOMS = frozenset({"office", "living_room", "kitchen", "bedroom", "downstairs", "stairs"})
 OFFICE_ROOMS = frozenset({"office"})
 OFFICE_ONLY_TOOLS = frozenset({"gmail_search", "gmail_read_message", "gmail_create_draft", "calendar_list_events"})
+TIMER_ACTION_TOOLS = frozenset({"timer_set", "timer_cancel"})
 BASE_TOOLS = frozenset({
     "ha_control_entity", "ha_get_state", "ha_list_home_summary", "ha_get_camera_snapshot", "end_session",
-})
+    "timer_list",
+}) | TIMER_ACTION_TOOLS
 
 
 def normalize_room(room: str) -> str:
@@ -56,6 +58,10 @@ def authorize_action(
         if tier != "high":
             return PolicyDecision(False, "Office Google tools require high-confidence voice verification.", True)
         return PolicyDecision(True, "", True)
+    if tool_name in TIMER_ACTION_TOOLS:
+        if role not in {"admin", "household"} or tier not in {"high", "grace"}:
+            return PolicyDecision(False, "Changing timers requires a verified household speaker.")
+        return PolicyDecision(True, "")
     if tool_name == "ha_control_entity":
         fireplace = entity_id in house.fireplace_entities
         if role not in {"admin", "household"}:

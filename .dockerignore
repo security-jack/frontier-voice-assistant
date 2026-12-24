@@ -3,6 +3,7 @@
 .env*
 *.env
 data/
+data/esphome_satellites.json
 models/
 tests/
 **/__pycache__/

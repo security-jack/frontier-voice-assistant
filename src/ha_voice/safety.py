@@ -14,7 +14,7 @@ ACTIONS_BY_DOMAIN = MappingProxyType({
     "switch": _POWER,
     "button": frozenset({"press"}),
     "select": frozenset({"select_option"}),
-    "media_player": _POWER | {"media_pause", "media_play", "volume_set"},
+    "media_player": _POWER | {"media_pause", "media_play", "volume_set", "select_source"},
     "todo": frozenset({"add_todo_item"}),
 })
 # Completion-only capabilities, never exposed through the model's write tool.

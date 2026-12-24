@@ -20,6 +20,7 @@ from .policy import KNOWN_ROOMS, normalize_room
 from .satellite_client import SatelliteClient
 from .satellite_protocol import SatelliteRegistry, init_hub_tls
 from .telemetry import TelemetryRecorder, pcm_stats
+from .timers import TimerManager
 from .usage import UsageLedger
 from .voice_id import Embedding, SherpaExtractor, VoiceProfileStore, ensure_model
 from .wake_word import WAKE_MODELS, WakeWordDetector, drain_cooldown, make_sleep_chime, make_wake_chime, wait_for_wake_word
@@ -172,7 +173,9 @@ async def _run(args: argparse.Namespace, settings: Settings) -> int:
         ha = await stack.enter_async_context(HomeAssistantClient(settings))
         google = await stack.enter_async_context(GoogleWorkspaceClient(settings))
         guard = AlarmGuard(settings, telemetry=telemetry) if settings.alarm_guard_required else None
-        live = LiveClient(settings, ha, google=google, alarm_guard=guard, telemetry=telemetry)
+        timers = TimerManager(on_expire=lambda timer: live.play_timer_alert(timer))
+        live = LiveClient(settings, ha, google=google, alarm_guard=guard, telemetry=telemetry, timers=timers)
+        stack.push_async_callback(timers.aclose)
         if guard is not None:
             await stack.enter_async_context(guard)
         await live.prepare_voice_id()
@@ -188,6 +191,8 @@ async def _run(args: argparse.Namespace, settings: Settings) -> int:
             while True:
                 _print_listening(detector)
                 await wait_for_wake_word(audio, detector, alarm_allows=alarm_allows, telemetry=telemetry)
+                if settings.timer_chime_path is not None:
+                    audio.clear_output()
                 ignore_voice_before_ts = 0.0
                 if wake_chime:
                     audio.enqueue_output(wake_chime)

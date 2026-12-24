@@ -26,7 +26,9 @@ from .satellite_protocol import (
     make_client_ssl_context, pack_audio, unpack_audio, unpack_ota_chunk,
 )
 from .telemetry import TelemetryRecorder, pcm_stats
-from .wake_word import WakeWordDetector, drain_cooldown, make_sleep_chime, make_wake_chime, wait_for_wake_word
+from .wake_word import (
+    WakeWordDetector, drain_cooldown, make_sleep_chime, make_timer_chime, make_wake_chime, wait_for_wake_word,
+)
 
 log = logging.getLogger(__name__)
 _OTA_FAILURE_BACKOFF_S = 300.0
@@ -62,6 +64,7 @@ class SatelliteClient:
         self.ota_busy = False
         self._ota_retry_after: dict[tuple[int, int, int], float] = {}
         self._wake_chime_enabled = settings.wake_chime_enabled
+        self._timer_playing = False
 
     async def run(self) -> int:
         settings = self.settings
@@ -96,7 +99,9 @@ class SatelliteClient:
                         additional_headers={"Authorization": f"Bearer {settings.satellite_token}"},
                         max_size=MAX_AUDIO_FRAME, max_queue=8, compression=None, close_timeout=2, logger=WIRE_LOGGER,
                     ) as socket:
-                        await _send(socket, encode_control("hello", version=__version__, protocol=PROTOCOL_VERSION))
+                        await _send(socket, encode_control(
+                            "hello", version=__version__, protocol=PROTOCOL_VERSION, timer_alerts=True,
+                        ))
                         offer = None
                         if slots is not None and not confirmed:
                             offer = await self._confirm_link(socket, detector, slots)
@@ -113,6 +118,7 @@ class SatelliteClient:
                     log.warning("Satellite link unavailable (%s); reconnecting.", type(exc).__name__)
                 finally:
                     audio.clear_output()
+                    self._timer_playing = False
                     detector.reset()
                 if connected_at is not None and time.monotonic() - connected_at >= 15:
                     delay = 1.0
@@ -164,6 +170,15 @@ class SatelliteClient:
                         msg_type = message.get("type")
                         if msg_type == "config":
                             self._apply_config(detector, message)
+                        elif msg_type == "timer_alert":
+                            if wake not in done:
+                                pcm = make_timer_chime(self.settings.timer_chime_path)
+                                if pcm:
+                                    audio.enqueue_output(pcm)
+                                    self._timer_playing = True
+                        elif msg_type == "clear_output":
+                            audio.clear_output()
+                            self._timer_playing = False
                         elif msg_type == "ota_available":
                             if wake not in done and self._can_update(message):
                                 return message
@@ -208,7 +223,9 @@ class SatelliteClient:
                         audio.clear_output()
                     elif decision.get("type") == "config":
                         self._apply_config(detector, decision)
-                    elif decision.get("type") in ("ota_available", "ota_begin", "ota_end", "ota_abort", "ota_denied"):
+                    elif decision.get("type") in (
+                        "ota_available", "ota_begin", "ota_end", "ota_abort", "ota_denied", "timer_alert",
+                    ):
                         continue
                     elif decision.get("type") == "session_end":
                         # The alarm can cancel an accepted wake before session_start is sent.
@@ -246,7 +263,9 @@ class SatelliteClient:
                     audio.clear_output()
                 elif message.get("type") == "config":
                     self._apply_config(detector, message)
-                elif message.get("type") in ("ota_available", "ota_begin", "ota_end", "ota_abort", "ota_denied"):
+                elif message.get("type") in (
+                    "ota_available", "ota_begin", "ota_end", "ota_abort", "ota_denied", "timer_alert",
+                ):
                     continue
                 elif message.get("type") == "session_end":
                     return message.get("play_sleep_chime") is True
@@ -362,12 +381,14 @@ class SatelliteClient:
                     else await self._wait_for_wake(socket, audio, detector))
             initial_offer = None
             if isinstance(wake, dict):
+                self._stop_timer_audio(audio)
                 if await self._receive_ota(socket, wake):
                     return True
                 _discard_mic(audio)
                 detector.reset()
                 continue
             prob, rms = wake
+            self._stop_timer_audio(audio)
             decision, buffered = await self._request_session(socket, audio, prob, rms, detector=detector)
             if decision["type"] == "session_denied":
                 _discard_mic(audio)
@@ -378,3 +399,8 @@ class SatelliteClient:
             if await self._stream(socket, audio, buffered, detector=detector) and self._wake_chime_enabled:
                 audio.enqueue_output(make_sleep_chime())
             await drain_cooldown(audio, detector, self.settings.wake_word_cooldown_s)
+
+    def _stop_timer_audio(self, audio: AudioEngine) -> None:
+        if self._timer_playing:
+            self._timer_playing = False
+            audio.clear_output()

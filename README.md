@@ -218,6 +218,31 @@ starting a session. Satellites listen locally and stream microphone audio only
 after the hub accepts a wake. The authenticated token determines the room.
 Use a hub hostname or IP listed in its certificate.
 
+### ESPHome voice satellites
+
+For a device running ESPHome firmware with API voice audio and speaker support,
+copy `esphome_satellites.example.json` to the gitignored
+`data/esphome_satellites.json`. Replace the documentation addresses and the key
+placeholders with each device's host and a private base64-encoded 32-byte Noise
+key. The hub connects over the encrypted native API; it does not accept
+unencrypted devices or use a UDP audio port. Use one satellite per room and do
+not give Home Assistant a competing voice-assistant subscription to that
+device. A native API wake request without a measured RMS has lower priority
+than a simultaneous WebSocket wake with measured audio.
+The firmware must support native PCM playback while idle to use timer chimes,
+and must flush its speaker on stream end for immediate interruption.
+
+### Room timers and Sonos favourites
+
+Set, list or cancel timers by voice in any room. Timers are stored in memory,
+stay scoped to their originating room, and do not survive a restart. Timer tools
+and expiry alerts require confirmed disarmed alarm status. To enable audible alerts, set `TIMER_CHIME_PATH`
+on the local app, WebSocket satellite or hub (for ESPHome) to a pre-rendered
+24 kHz mono PCM16 WAV of up to three seconds. Without a file, expiry is silent.
+
+For an allowlisted Sonos media player, ask to play a favourite by its exact
+name. The assistant can check Home Assistant's `source_list` first.
+
 For Docker on the Pi 5, make `data/hub_state/` and `models/` writable by UID 1000,
 provision TLS and tokens on the host, and supply the existing
 configuration through the Compose environment file. Set `HUB_BIND_IP` in the

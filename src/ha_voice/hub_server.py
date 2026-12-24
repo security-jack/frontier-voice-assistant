@@ -4,6 +4,7 @@ import asyncio
 import base64
 import hashlib
 import logging
+import math
 import time
 from contextlib import AsyncExitStack
 from dataclasses import dataclass, field
@@ -18,16 +19,20 @@ from websockets.http11 import Request, Response
 from .alarm_guard import AlarmGuard
 from .audio import PLAY_RATE, is_voiced
 from .config import Settings
+from .esphome_bridge import EsphomeAudioBridge, EsphomeSatelliteManager, load_esphome_satellites
 from .google_client import GoogleWorkspaceClient
 from .ha_client import HomeAssistantClient
 from .live_client import LiveClient
 from .ota import OtaError, load_hub_ota_release, open_ota_file, parse_version
+from .policy import normalize_room
 from .satellite_protocol import (
     AUDIO_DOWN, AUDIO_UP, MAX_AUDIO_FRAME, MAX_AUDIO_PCM, MAX_OTA_CHUNK, WIRE_LOGGER, SatelliteRegistry,
     decode_control, encode_control, make_server_ssl_context, pack_audio, pack_ota_chunk, unpack_audio,
 )
 from .telemetry import TelemetryRecorder
+from .timers import TimerInfo, TimerManager
 from .voice_id import ParallelVoiceVerifier, create_verifier
+from .wake_word import TIMER_CHIME_MAX_SECONDS, make_timer_chime
 
 log = logging.getLogger(__name__)
 _CLEAR_OUTPUT = encode_control("clear_output")
@@ -38,11 +43,12 @@ _MAX_CONNECTIONS = 16
 _AUTH_RECHECK_S = 1.0
 
 
-def _is_session_start(frame: str) -> bool:
+def _control_type(frame: str) -> str | None:
     try:
-        return decode_control(frame).get("type") == "session_start"
+        kind = decode_control(frame).get("type")
+        return kind if isinstance(kind, str) else None
     except ValueError:
-        return False
+        return None
 
 
 class RemoteAudioBridge:
@@ -81,7 +87,7 @@ class RemoteAudioBridge:
         controls: list[str] = []
         while not self.send_queue.empty():
             message = self.send_queue.get_nowait()
-            if isinstance(message, str) and message != _CLEAR_OUTPUT and not _is_session_start(message):
+            if isinstance(message, str) and _control_type(message) not in {"clear_output", "session_start", "timer_alert"}:
                 controls.append(message)
         for message in controls:
             self.send_queue.put_nowait(message)
@@ -126,6 +132,8 @@ class _Satellite:
     ota_offer_task: asyncio.Task[None] | None = None
     ota_task: asyncio.Task[None] | None = None
     ota_interrupted: bool = False
+    timer_alerts: bool = False
+    timer_alert_until: float = 0.0
 
     def control(self, msg_type: str, **fields: Any) -> bool:
         try:
@@ -134,6 +142,13 @@ class _Satellite:
             self.overloaded.set()
             return False
         return True
+
+
+@dataclass(eq=False, slots=True)
+class _EsphomeWake:
+    room: str
+    bridge: EsphomeAudioBridge
+    decision: asyncio.Future[bool]
 
 
 class VoiceHubServer:
@@ -147,10 +162,12 @@ class VoiceHubServer:
         self.ha: HomeAssistantClient
         self.google: GoogleWorkspaceClient
         self.voice_verifier: ParallelVoiceVerifier | None = None
+        self.timers = TimerManager(on_expire=self._on_timer_expired)
+        self.esphome: EsphomeSatelliteManager | None = None
         self._satellites: dict[str, _Satellite] = {}
-        self._candidates: dict[_Satellite, float] = {}
+        self._candidates: dict[_Satellite | _EsphomeWake, float] = {}
         self._arbitration_task: asyncio.Task[None] | None = None
-        self._active: _Satellite | None = None
+        self._active: _Satellite | _EsphomeWake | None = None
         self._session_task: asyncio.Task[None] | None = None
         self._last_room: str | None = None
 
@@ -160,6 +177,17 @@ class VoiceHubServer:
 
     def alarm_allows(self) -> bool:
         return self.alarm_guard.is_disarmed()
+
+    async def _on_timer_expired(self, timer: TimerInfo) -> None:
+        if not self.alarm_allows() or (self._active is not None and self._active.room == timer.room):
+            return
+        satellite = self._satellites.get(timer.room)
+        if satellite is not None and satellite.timer_alerts and satellite.ota_task is None and self._verify_link(satellite):
+            satellite.control("timer_alert", label=timer.label)
+        elif self.esphome is not None:
+            pcm = make_timer_chime(self.settings.timer_chime_path)
+            if pcm and self.alarm_allows():
+                await self.esphome.play_timer_chime(timer.room, pcm)
 
     async def run(self) -> None:
         signing_key = self.settings.ota_dir / "ota_signing.key"
@@ -171,6 +199,7 @@ class VoiceHubServer:
             log.error("Move the legacy CA private key out of the server TLS directory before starting the hub.")
             raise FileExistsError("Legacy CA private key in server TLS directory.")
         tls = make_server_ssl_context(self.settings.hub_tls_cert_path, self.settings.hub_tls_key_path)
+        esphome_configs = load_esphome_satellites(self.settings.esphome_satellites_path)
         async with AsyncExitStack() as stack:
             self.ha = await stack.enter_async_context(HomeAssistantClient(self.settings))
             self.google = await stack.enter_async_context(GoogleWorkspaceClient(self.settings))
@@ -182,6 +211,11 @@ class VoiceHubServer:
                 if self.voice_verifier is not None:
                     stack.callback(self.voice_verifier.close)
             await stack.enter_async_context(self.alarm_guard)
+            if esphome_configs:
+                self.esphome = EsphomeSatelliteManager(esphome_configs, self)
+                stack.push_async_callback(self.esphome.aclose)
+                await self.esphome.start()
+            stack.push_async_callback(self.timers.aclose)
             server = await stack.enter_async_context(serve(
                 self._handle, self.settings.hub_bind_host, self.settings.hub_port,
                 ssl=tls, process_request=self._authenticate, create_connection=_Connection,
@@ -283,14 +317,17 @@ class VoiceHubServer:
         while True:
             frame = await satellite.outbound.get()
             async with satellite.send_lock:
-                start = isinstance(frame, str) and _is_session_start(frame)
-                if (start or isinstance(frame, bytes) or frame == _SLEEP_END) and not self._verify_link(satellite):
+                kind = _control_type(frame) if isinstance(frame, str) else None
+                plays = kind in {"session_start", "timer_alert"} or isinstance(frame, bytes)
+                if (plays or frame == _SLEEP_END) and not self._verify_link(satellite):
                     return
                 if not self.alarm_allows():
-                    if start or isinstance(frame, bytes):
+                    if plays:
                         continue
                     if frame == _SLEEP_END:
                         frame = _SILENT_END
+                if kind == "timer_alert":
+                    satellite.timer_alert_until = time.monotonic() + TIMER_CHIME_MAX_SECONDS
                 await self._send_frame(satellite, frame)
 
     @staticmethod
@@ -343,15 +380,47 @@ class VoiceHubServer:
         elif self._session_task is not None:
             satellite.control("session_denied", reason="busy")
         elif satellite not in self._candidates:
-            for peer in self._satellites.values():
-                if peer.ota_task is not None:
-                    peer.ota_interrupted = True
-            self._candidates[satellite] = rms
-            if self._arbitration_task is None:
-                if len(self._satellites) == 1 or self.settings.hub_arbitration_ms == 0:
-                    self._choose_winner()
-                else:
-                    self._arbitration_task = asyncio.create_task(self._arbitrate())
+            self._queue_wake(satellite, rms)
+
+    def _queue_wake(self, candidate: _Satellite | _EsphomeWake, rms: float) -> None:
+        for peer in self._satellites.values():
+            if peer.ota_task is not None:
+                peer.ota_interrupted = True
+        self._candidates[candidate] = rms
+        if self._arbitration_task is None:
+            esphome_count = self.esphome.connected_count if self.esphome is not None else 0
+            connected = len(self._satellites) + max(esphome_count, int(isinstance(candidate, _EsphomeWake)))
+            if connected <= 1 or self.settings.hub_arbitration_ms == 0:
+                self._choose_winner()
+            else:
+                self._arbitration_task = asyncio.create_task(self._arbitrate())
+
+    async def request_esphome_wake(self, room: str, bridge: EsphomeAudioBridge, rms: float = 0.0) -> bool:
+        room = normalize_room(room)
+        if not self.alarm_allows() or self._session_task is not None:
+            return False
+        if not math.isfinite(rms) or not 0.0 <= rms <= 32768.0:
+            return False
+        if any(isinstance(peer, _EsphomeWake) and peer.bridge is bridge for peer in self._candidates):
+            return False
+        decision: asyncio.Future[bool] = asyncio.get_running_loop().create_future()
+        candidate = _EsphomeWake(room, bridge, decision)
+        try:
+            self._queue_wake(candidate, rms)
+            return await decision
+        except asyncio.CancelledError:
+            self.stop_esphome_wake(bridge)
+            raise
+
+    def stop_esphome_wake(self, bridge: EsphomeAudioBridge) -> None:
+        for pending in tuple(self._candidates):
+            if isinstance(pending, _EsphomeWake) and pending.bridge is bridge:
+                self._candidates.pop(pending)
+                if not pending.decision.done():
+                    pending.decision.set_result(False)
+        if isinstance(self._active, _EsphomeWake) and self._active.bridge is bridge:
+            bridge.end_run()
+            self._cancel_session()
 
     def _hello(self, satellite: _Satellite, message: dict[str, Any]) -> None:
         version, protocol = message.get("version"), message.get("protocol")
@@ -363,6 +432,7 @@ class VoiceHubServer:
         except OtaError:
             raise ValueError("Invalid satellite hello version.") from None
         satellite.version, satellite.protocol = version, protocol
+        satellite.timer_alerts = message.get("timer_alerts") is True
         satellite.control("config", wake_threshold=self.settings.wake_word_threshold,
                           wake_chime_enabled=self.settings.wake_chime_enabled)
         satellite.ota_offer_task = asyncio.create_task(self._offer_ota(satellite))
@@ -460,26 +530,47 @@ class VoiceHubServer:
         if self._arbitration_task is not None:
             self._arbitration_task.cancel()
             self._arbitration_task = None
+        for candidate in self._candidates:
+            if isinstance(candidate, _EsphomeWake) and not candidate.decision.done():
+                candidate.decision.set_result(False)
         self._candidates.clear()
+
+    @staticmethod
+    def _deny_wake(candidate: _Satellite | _EsphomeWake, reason: str) -> None:
+        if isinstance(candidate, _Satellite):
+            candidate.control("session_denied", reason=reason)
+        elif not candidate.decision.done():
+            candidate.decision.set_result(False)
 
     def _choose_winner(self) -> None:
         candidates, self._candidates = self._candidates, {}
-        candidates = {satellite: rms for satellite, rms in candidates.items() if self._verify_link(satellite)}
+        candidates = {
+            candidate: rms for candidate, rms in candidates.items()
+            if (self._verify_link(candidate) if isinstance(candidate, _Satellite) else not candidate.decision.done())
+        }
         if not candidates:
             return
         if not self.alarm_allows():
-            for satellite in candidates:
-                satellite.control("session_denied", reason="alarm_locked")
+            for candidate in candidates:
+                self._deny_wake(candidate, "alarm_locked")
             return
         winner = max(candidates, key=candidates.__getitem__)
         self._emit("hub_wake_arbitration", winner_room=winner.room, candidates=len(candidates))
-        for satellite in candidates:
-            if satellite is not winner:
-                satellite.control("session_denied", reason="lost_arbitration")
-        bridge = RemoteAudioBridge(winner.outbound, vad_rms=self.settings.voice_id_vad_rms)
-        if not winner.control("session_start", play_chime=self.settings.wake_chime_enabled):
-            return
-        winner.bridge = bridge
+        for candidate in candidates:
+            if candidate is not winner:
+                self._deny_wake(candidate, "lost_arbitration")
+        bridge: RemoteAudioBridge | EsphomeAudioBridge
+        if isinstance(winner, _Satellite):
+            bridge = RemoteAudioBridge(winner.outbound, vad_rms=self.settings.voice_id_vad_rms)
+            if not winner.control("session_start", play_chime=self.settings.wake_chime_enabled):
+                return
+            winner.bridge = bridge
+        else:
+            bridge = winner.bridge
+            if not bridge.start_session():
+                self._deny_wake(winner, "unavailable")
+                return
+            winner.decision.set_result(True)
         self._active = winner
         task = self._session_task = asyncio.create_task(self._run_session(winner, bridge))
         task.add_done_callback(self._release_session)
@@ -494,11 +585,13 @@ class VoiceHubServer:
         if task is not None and not task.done() and not task.cancelling():
             task.cancel()
 
-    async def _run_session(self, satellite: _Satellite, bridge: RemoteAudioBridge) -> None:
+    async def _run_session(
+        self, satellite: _Satellite | _EsphomeWake, bridge: RemoteAudioBridge | EsphomeAudioBridge,
+    ) -> None:
         completed = False
         self._emit("hub_session_started", room=satellite.room)
         try:
-            if not self._verify_link(satellite) or not self.alarm_allows():
+            if not self.alarm_allows() or (isinstance(satellite, _Satellite) and not self._verify_link(satellite)):
                 return
             if self._last_room != satellite.room and self.voice_verifier is not None:
                 self.voice_verifier.clear_grace()
@@ -506,9 +599,11 @@ class VoiceHubServer:
             live = LiveClient(
                 self.settings.model_copy(update={"default_room": satellite.room}), self.ha, google=self.google,
                 alarm_guard=self.alarm_guard, voice_verifier=self.voice_verifier, telemetry=self.telemetry,
-                manage_alarm_callback=False,
+                manage_alarm_callback=False, timers=self.timers,
             )
-            ignore_before = time.monotonic() + (0.15 if self.settings.wake_chime_enabled else 0.0)
+            ignore_before = time.monotonic() + (
+                0.15 if isinstance(satellite, _Satellite) and self.settings.wake_chime_enabled else 0.0
+            )
             completed = await live.run_session(audio=bridge, ignore_voice_before_ts=ignore_before)
         except Exception as exc:
             log.warning("Hub Live session failed (%s).", type(exc).__name__)
@@ -517,7 +612,10 @@ class VoiceHubServer:
                 self._end_session(satellite, completed=completed)
             self._emit("hub_session_ended", room=satellite.room)
 
-    def _end_session(self, satellite: _Satellite, *, completed: bool) -> None:
+    def _end_session(self, satellite: _Satellite | _EsphomeWake, *, completed: bool) -> None:
+        if isinstance(satellite, _EsphomeWake):
+            satellite.bridge.end_run()
+            return
         bridge = satellite.bridge
         if bridge is None:
             return
@@ -531,9 +629,23 @@ class VoiceHubServer:
         for satellite in self._satellites.values():
             if satellite.ota_task is not None:
                 satellite.ota_interrupted = True
-        for satellite in self._candidates:
-            satellite.control("session_denied", reason="alarm_locked")
+            # Do not replay an alert queued before the lock if the alarm disarms
+            # while a slow connection is still draining its outbound queue.
+            queued: list[str | bytes] = []
+            while not satellite.outbound.empty():
+                frame = satellite.outbound.get_nowait()
+                if not isinstance(frame, str) or _control_type(frame) != "timer_alert":
+                    queued.append(frame)
+            for frame in queued:
+                satellite.outbound.put_nowait(frame)
+            if satellite is not self._active and satellite.timer_alert_until > time.monotonic():
+                satellite.timer_alert_until = 0.0
+                satellite.control("clear_output")
+        for candidate in self._candidates:
+            self._deny_wake(candidate, "alarm_locked")
         self._cancel_arbitration()
+        if self.esphome is not None:
+            self.esphome.clear_timer_chimes()
         if self.voice_verifier is not None:
             self.voice_verifier.clear_grace()
         if self._active is not None:

@@ -33,6 +33,7 @@ class Settings(BaseSettings):
     ha_alarm_entity: str = Field(default="alarm_control_panel.home_alarm", pattern=r"^[a-z0-9_]+\.[a-z0-9_]+$")
     ha_completion_notify_service: str = Field(default="mobile_app_owner_phone", pattern=r"^[a-z0-9_]+$")
     house_config_path: Path = Path("data/house_config.json")
+    timer_chime_path: Path | None = None
     alarm_guard_enabled: bool = True
     alarm_stale_seconds: float = Field(default=30.0, gt=0, allow_inf_nan=False)
     voice_id_enabled: bool = True
@@ -79,6 +80,7 @@ class Settings(BaseSettings):
     hub_tls_san_ips: tuple[str, ...] = ("127.0.0.1",)
     hub_tls_san_dns: tuple[str, ...] = ("localhost",)
     satellites_path: Path = Path("data/satellites.json")
+    esphome_satellites_path: Path = Path("data/esphome_satellites.json")
     hub_arbitration_ms: int = Field(default=120, ge=0, le=500)
     satellite_hub_url: str = "wss://voice-hub.local:8765"
     satellite_token: str = Field(default="", repr=False)
@@ -115,6 +117,8 @@ class Settings(BaseSettings):
             raise ValueError("Debug log path cannot collide with Google credential files.")
         if self.house_config_path.resolve() in debug_targets | protected:
             raise ValueError("House config path cannot collide with debug logs or Google credential files.")
+        if self.esphome_satellites_path.resolve() in debug_targets:
+            raise ValueError("Debug log path cannot collide with the ESPHome satellite configuration.")
         tls_paths = (
             self.satellites_path, self.hub_tls_key_path, self.hub_tls_cert_path,
             self.hub_ca_cert_path, self.hub_ca_cert_path.with_suffix(".key"), self.satellite_ca_cert_path,

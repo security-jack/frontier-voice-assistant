@@ -1,0 +1,12 @@
+{
+  "kitchen": {
+    "host": "192.0.2.201",
+    "port": 6053,
+    "noise_psk": "<BASE64_32_BYTE_NOISE_KEY>"
+  },
+  "living_room": {
+    "host": "192.0.2.202",
+    "port": 6053,
+    "noise_psk": "<BASE64_32_BYTE_NOISE_KEY>"
+  }
+}
