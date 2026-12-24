@@ -19,7 +19,7 @@ from .reminders import printable_text
 
 log = logging.getLogger(__name__)
 
-McpCategory = Literal["pi", "lists", "deals", "finance", "property"]
+McpCategory = Literal["pi", "ha", "lists", "deals", "finance", "property"]
 McpAccess = Literal["public", "household", "admin"]
 
 BLOCKED_MCP_SERVERS = frozenset({"trading212"})

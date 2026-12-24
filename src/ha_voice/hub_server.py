@@ -243,10 +243,20 @@ class VoiceHubServer:
             if notify_message:
                 await self.ha.notify_reminder(notify_fallback_speaker, title=notify_title, message=notify_message)
 
-        def targets() -> tuple[list[_Satellite], set[str]]:
+        def active_target() -> _Satellite | _EsphomeWake | None:
+            active = self._active
+            if active is None or active.bridge is None:
+                return None
+            if "all" not in rooms and active.room not in rooms:
+                return None
+            if isinstance(active, _Satellite) and not self._verify_link(active):
+                return None
+            return active
+
+        def targets(*, exclude_active: bool = True) -> tuple[list[_Satellite], set[str]]:
             esp = set(self.esphome.connected_rooms) if self.esphome is not None else set()
             selected = (set(self._satellites) | esp) if "all" in rooms else set(rooms)
-            if self._active is not None:
+            if exclude_active and self._active is not None:
                 selected.discard(self._active.room)
             selected.difference_update(candidate.room for candidate in self._candidates)
             ws = [peer for room in selected if (peer := self._satellites.get(room)) is not None
@@ -259,11 +269,12 @@ class VoiceHubServer:
             await notify()
             return
         ws, esp = targets()
-        if not ws and not esp:
+        active = active_target()
+        if not ws and not esp and active is None:
             await notify()
             return
         epoch = self._announcement_epoch
-        if esp or any(p.announcements for p in ws):
+        if esp or active is not None or any(p.announcements for p in ws):
             async with self._tts_semaphore:
                 pcm = await announcement_pcm(speech_text, settings=self.settings)
         else:
@@ -273,17 +284,73 @@ class VoiceHubServer:
             return
         ws, esp = targets()
         delivered = False
+        delivered_rooms: set[str] = set()
         for peer in ws:
             if peer.announcements and pcm:
-                delivered = self._queue_announcement(peer, pcm) or delivered
+                if self._queue_announcement(peer, pcm):
+                    delivered = True
+                    delivered_rooms.add(peer.room)
             elif legacy_timer_label is not None and peer.timer_alerts:
                 if peer.control("timer_alert", label=legacy_timer_label):
                     peer.timer_alert_until = time.monotonic() + TIMER_CHIME_MAX_SECONDS
                     delivered = True
+                    delivered_rooms.add(peer.room)
         if pcm and esp and self.esphome is not None:
-            results = await asyncio.gather(*(self.esphome.play_announcement(room, pcm) for room in esp),
+            esp_rooms = list(esp)
+            results = await asyncio.gather(*(self.esphome.play_announcement(room, pcm) for room in esp_rooms),
                                            return_exceptions=True)
-            delivered = delivered or any(result is True for result in results)
+            for room, result in zip(esp_rooms, results, strict=True):
+                if result is True:
+                    delivered = True
+                    delivered_rooms.add(room)
+        active = active_target()
+        if pcm and len(pcm) <= MAX_ALERT_PCM_BYTES and active is not None and active.room not in delivered_rooms:
+            active_room = active.room
+            bridge = active.bridge
+            if bridge is not None:
+                # Wait briefly if Gemini is mid-sentence so timer/reminder audio doesn't talk over it.
+                wait_deadline = time.monotonic() + 4.0
+                while (
+                    self._active is active and active.bridge is bridge
+                    and bridge.output_pending() and time.monotonic() < wait_deadline
+                    and self.alarm_allows() and epoch == self._announcement_epoch
+                ):
+                    await asyncio.sleep(0.05)
+                if not self.alarm_allows() or epoch != self._announcement_epoch:
+                    if not delivered:
+                        await notify()
+                    return
+                if (
+                    self._active is active and active.bridge is bridge
+                    and (not isinstance(active, _Satellite) or self._verify_link(active))
+                    and (not isinstance(bridge, EsphomeAudioBridge) or bridge.is_running)
+                ):
+                    if isinstance(active, _Satellite):
+                        chunks = (len(pcm) + _ALERT_CHUNK - 1) // _ALERT_CHUNK
+                        if active.outbound.qsize() + chunks + 1 <= (active.outbound.maxsize or _OUTBOUND_LIMIT) - 2:
+                            for offset in range(0, len(pcm), _ALERT_CHUNK):
+                                bridge.enqueue_output(pcm[offset:offset + _ALERT_CHUNK])
+                            bridge.finish_response()
+                            delivered = True
+                            delivered_rooms.add(active_room)
+                    else:
+                        for offset in range(0, len(pcm), _ALERT_CHUNK):
+                            bridge.enqueue_output(pcm[offset:offset + _ALERT_CHUNK])
+                        bridge.finish_response()
+                        delivered = True
+                        delivered_rooms.add(active_room)
+                elif self._active is None or self._active.room != active_room:
+                    # Session ended while waiting; deliver to the now-idle room immediately.
+                    idle_ws, idle_esp = targets()
+                    for peer in idle_ws:
+                        if peer.room == active_room and peer.announcements:
+                            delivered = self._queue_announcement(peer, pcm) or delivered
+                        elif peer.room == active_room and legacy_timer_label is not None and peer.timer_alerts:
+                            if peer.control("timer_alert", label=legacy_timer_label):
+                                peer.timer_alert_until = time.monotonic() + TIMER_CHIME_MAX_SECONDS
+                                delivered = True
+                    if active_room in idle_esp and self.esphome is not None:
+                        delivered = (await self.esphome.play_announcement(active_room, pcm)) or delivered
         if not delivered:
             await notify()
 
@@ -322,11 +389,12 @@ class VoiceHubServer:
             self.ha = await stack.enter_async_context(HomeAssistantClient(self.settings))
             self.google = await stack.enter_async_context(GoogleWorkspaceClient(self.settings))
             mcp_servers = load_mcp_servers(self.settings.mcp_servers_path)
-            if mcp_servers:
+            if mcp_servers or self.settings.web_search_enabled or self.settings.news_feeds_enabled:
                 mcp_client = await stack.enter_async_context(McpHttpClient(mcp_servers))
                 self.mcp_router = McpLookupRouter(self.settings, mcp_client)
                 stack.push_async_callback(self.mcp_router.aclose)
-                log.info("Configured %d local MCP server(s).", len(mcp_servers))
+                if mcp_servers:
+                    log.info("Configured %d local MCP server(s).", len(mcp_servers))
             if self.settings.voice_id_required:
                 try:
                     self.voice_verifier = await create_verifier(self.settings)

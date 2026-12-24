@@ -199,7 +199,7 @@ async def _run(args: argparse.Namespace, settings: Settings) -> int:
         google = await stack.enter_async_context(GoogleWorkspaceClient(settings))
         mcp_servers = load_mcp_servers(settings.mcp_servers_path)
         mcp_router: McpLookupRouter | None = None
-        if mcp_servers:
+        if mcp_servers or settings.web_search_enabled or settings.news_feeds_enabled:
             mcp_client = await stack.enter_async_context(McpHttpClient(mcp_servers))
             mcp_router = McpLookupRouter(settings, mcp_client)
             stack.push_async_callback(mcp_router.aclose)

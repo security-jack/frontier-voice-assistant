@@ -21,6 +21,16 @@
       "untrusted_external": false
     },
     {
+      "name": "homeassistant_ro",
+      "url": "http://mcp-homeassistant-ro:8090/mcp",
+      "category": "ha",
+      "description": "Home Assistant entity history, logbook, sensor trends, device and area registry, and entity search",
+      "access": "public",
+      "read_tools": ["ha_overview", "ha_get_states", "ha_search_entities", "ha_get_history", "ha_get_logbook", "ha_get_registry"],
+      "denied_tools": ["ha_get_logs", "ha_get_automation_config", "ha_get_script_config", "ha_get_automation_traces", "ha_get_automation_trace", "ha_get_config", "ha_list_dashboards", "ha_get_dashboard", "ha_get_services"],
+      "untrusted_external": true
+    },
+    {
       "name": "hotukdeals",
       "url": "http://mcp-hotukdeals:8090/mcp",
       "category": "deals",

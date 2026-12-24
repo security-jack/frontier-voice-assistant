@@ -66,6 +66,8 @@ def _settings(tmp_path: Path, **overrides) -> Settings:
         "voiceprints_path": tmp_path / "voiceprints.json",
         "voice_id_model_path": tmp_path / "model.onnx",
         "data_dir": tmp_path,
+        "web_search_enabled": False,
+        "news_feeds_enabled": False,
     }
     base.update(overrides)
     return Settings(**base)
@@ -101,14 +103,23 @@ def _server_config(
     )
 
 
-def test_valid_example_mcp_config_loads_all_nine_servers():
+def test_valid_example_mcp_config_loads_all_ten_servers():
     path = Path(__file__).resolve().parents[1] / "mcp_servers.example.json"
     servers = load_mcp_servers(path)
-    assert len(servers) == 9
+    assert len(servers) == 10
     assert set(servers) == {
-        "anylist", "pi_health", "hotukdeals", "yahoo_finance", "rightmove",
-        "propertytrack", "land_registry", "uk_schools", "property_context",
+        "homeassistant_ro", "anylist", "pi_health", "hotukdeals", "yahoo_finance",
+        "rightmove", "propertytrack", "land_registry", "uk_schools", "property_context",
     }
+    assert servers["homeassistant_ro"].access == "public"
+    assert servers["homeassistant_ro"].category == "ha"
+    assert servers["homeassistant_ro"].untrusted_external is True
+    assert set(servers["homeassistant_ro"].read_tools) == {
+        "ha_overview", "ha_get_states", "ha_search_entities",
+        "ha_get_history", "ha_get_logbook", "ha_get_registry",
+    }
+    assert "ha_get_logs" in servers["homeassistant_ro"].denied_tools
+    assert "ha_get_automation_config" in servers["homeassistant_ro"].denied_tools
     assert servers["pi_health"].access == "admin"
     assert servers["pi_health"].category == "pi"
     assert servers["anylist"].untrusted_external is False

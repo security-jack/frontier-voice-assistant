@@ -210,6 +210,10 @@ class EsphomeAudioBridge:
             with suppress(APIConnectionError, OSError):
                 self._send_event(Event.VOICE_ASSISTANT_RUN_END, None)
 
+    @property
+    def is_running(self) -> bool:
+        return self._running
+
     def output_pending(self) -> bool:
         return bool(self._outbound) or time.monotonic() < self._playback_until
 

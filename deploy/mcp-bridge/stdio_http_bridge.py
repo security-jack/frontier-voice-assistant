@@ -86,11 +86,24 @@ def _copy_secret(src_dir_fd: int, dir_fd: int, name: str) -> None:
         os.close(src_fd)
 
 
+_SERVICE_SECRETS_ENV: dict[str, str] = {
+    "anylist": "ANYLIST_SECRETS_DIR",
+    "hotukdeals": "HOTUKDEALS_SECRETS_DIR",
+    "homeassistant_ro": "HOMEASSISTANT_SECRETS_DIR",
+    "rightmove": "HOUSE_HUNTING_SECRETS_DIR",
+    "propertytrack": "HOUSE_HUNTING_SECRETS_DIR",
+    "land_registry": "HOUSE_HUNTING_SECRETS_DIR",
+    "uk_schools": "HOUSE_HUNTING_SECRETS_DIR",
+    "property_context": "HOUSE_HUNTING_SECRETS_DIR",
+}
+
+
 def _drop_privileges_and_prepare_secrets() -> None:
     os.umask(0o077)
-    os.environ["HOUSE_HUNTING_SECRETS_DIR"] = str(RUNTIME_DIR)
-    os.environ["HOTUKDEALS_SECRETS_DIR"] = str(RUNTIME_DIR)
-    os.environ["ANYLIST_SECRETS_DIR"] = str(RUNTIME_DIR)
+    service = os.environ.get("MCP_SERVICE", "").strip().lower()
+    secrets_env = _SERVICE_SECRETS_ENV.get(service)
+    if secrets_env:
+        os.environ[secrets_env] = str(RUNTIME_DIR)
     os.environ["HOME"] = str(RUNTIME_HOME)
     os.environ["XDG_CACHE_HOME"] = str(RUNTIME_HOME / ".cache")
     os.environ["XDG_DATA_HOME"] = str(RUNTIME_HOME / ".local/share")

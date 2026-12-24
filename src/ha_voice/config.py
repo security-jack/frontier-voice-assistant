@@ -63,6 +63,8 @@ class Settings(BaseSettings):
     mcp_decision_model: str = "gemini-decision-2"
     mcp_fast_model: str = "gemini-3.5-flash-lite"
     mcp_deep_model: str = "gemini-4-helium"
+    web_search_enabled: bool = True
+    news_feeds_enabled: bool = True
     timer_chime_path: Path | None = None
     alarm_guard_enabled: bool = True
     alarm_stale_seconds: float = Field(default=30.0, gt=0, allow_inf_nan=False)

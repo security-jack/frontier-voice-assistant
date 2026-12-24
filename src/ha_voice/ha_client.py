@@ -3,7 +3,9 @@ from __future__ import annotations
 import asyncio
 import logging
 import math
+from datetime import datetime
 from typing import TYPE_CHECKING, Any
+from zoneinfo import ZoneInfo
 
 import httpx
 
@@ -106,9 +108,22 @@ def _safe_text(value: object, limit: int = 120) -> bool:
     return isinstance(value, str) and 0 < len(value) <= limit and value.isprintable() and bool(value.strip())
 
 
+def _format_ha_timestamp(value: object, tz: ZoneInfo) -> str | None:
+    if not isinstance(value, str) or not value.strip() or len(value) > 64:
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.strip())
+    except ValueError:
+        return None
+    if parsed.tzinfo is not None:
+        parsed = parsed.astimezone(tz)
+    return parsed.strftime("%Y-%m-%d %H:%M:%S %Z").strip()
+
+
 class HomeAssistantClient:
     def __init__(self, settings: Settings, *, transport: httpx.AsyncBaseTransport | None = None):
         self._house = settings.house_config
+        self._tz = ZoneInfo(self._house.timezone)
         self._dry_run = settings.ha_dry_run
         if not self._dry_run and transport is None and (
             not settings.ha_token.strip() or settings.ha_token.startswith("<")
@@ -176,6 +191,8 @@ class HomeAssistantClient:
     async def get_state(self, entity_id: str) -> dict[str, Any]:
         entity_id = _resolve_read(entity_id, self._house)
         _require(check_read_allowed(entity_id, house=self._house))
+        last_changed: str | None = None
+        last_updated: str | None = None
         if self._dry_run:
             domain = entity_id.split(".")[0]
             default = "off" if domain in {"light", "switch", "fan", "calendar", "binary_sensor"} else "idle"
@@ -197,6 +214,8 @@ class HomeAssistantClient:
             if not isinstance(state_value, str) or not isinstance(attrs, dict):
                 return {"entity_id": entity_id, "error": _MALFORMED_STATE, "dry_run": False}
             state, attributes = state_value, attrs
+            last_changed = _format_ha_timestamp(data.get("last_changed"), self._tz)
+            last_updated = _format_ha_timestamp(data.get("last_updated"), self._tz)
         # Exclude camera access tokens, entity_picture URLs and arbitrary attributes.
         safe_attributes: dict[str, Any] = {}
         if not entity_id.startswith("alarm_control_panel."):
@@ -216,6 +235,10 @@ class HomeAssistantClient:
         if not _safe_text(state):
             state = "unknown"
         result = {"entity_id": entity_id, "state": state, "attributes": safe_attributes, "dry_run": self._dry_run}
+        if last_changed is not None:
+            result["last_changed"] = last_changed
+        if last_updated is not None:
+            result["last_updated"] = last_updated
         if state.strip().casefold() in {"unavailable", "unknown"}:
             result.update(
                 availability="unconfirmed",
